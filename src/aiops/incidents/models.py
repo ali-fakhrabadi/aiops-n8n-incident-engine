@@ -92,6 +92,8 @@ class EventKind(StrEnum):
     NOTIFICATION_DELIVERED = "notification_delivered"
     NOTIFICATION_SUPPRESSED = "notification_suppressed"
     NOTIFICATION_FAILED = "notification_failed"
+    NOTIFICATION_REDELIVERED = "notification_redelivered"  # queued to be sent again
+    REQUEUED = "requeued"  # an operator had a stage run again
 
 
 def _in(values: type[StrEnum]) -> str:
@@ -165,6 +167,13 @@ class Notification(Base):
         CheckConstraint(f"status IN ({_in(NotificationStatus)})", name="status"),
         CheckConstraint(f"reported_status IN ({_in(IncidentStatus)})", name="reported_status"),
         CheckConstraint("handoff_attempts >= 0", name="handoff_attempts"),
+        CheckConstraint("redeliveries >= 0", name="redeliveries"),
+        # The few rows the worker looks through for stuck and due notifications.
+        Index(
+            "ix_notifications_open",
+            "created_at",
+            postgresql_where=text("status IN ('pending', 'processing') OR retry_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -184,6 +193,12 @@ class Notification(Base):
     channel_message_id: Mapped[str | None] = mapped_column(String(64))
     execution_id: Mapped[str | None] = mapped_column(String(64))
     error: Mapped[str | None] = mapped_column(Text)
+    # How often it was queued again after n8n went silent or the channel refused it, and
+    # when a failed one is due next (None: the failure is final).
+    redeliveries: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # A page held back to a silent message, because a burst of pages rang already.
+    silent: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
 
 
 class OutboxMessage(Base):

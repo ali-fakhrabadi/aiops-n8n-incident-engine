@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from aiops.config import WorkerSettings
 from aiops.notifications.payload import PAYLOAD_VERSION
 from aiops.notifications.signing import AUDIENCE, ISSUER
 
@@ -84,6 +85,12 @@ def test_telegram_is_retried_and_reports_its_errors() -> None:
     page = _nodes()["Telegram: page on-call"]["parameters"]["additionalFields"]
     assert page["disable_notification"] is False
     assert "reply_to_message_id" not in page
+
+
+def test_an_execution_is_over_before_its_notification_is_sent_again() -> None:
+    timeout = WorkerSettings.model_fields["notification_delivery_timeout_seconds"].default
+
+    assert _workflow()["settings"]["executionTimeout"] < timeout
 
 
 def test_no_chat_id_or_secret_is_committed() -> None:

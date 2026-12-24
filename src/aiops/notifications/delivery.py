@@ -6,6 +6,10 @@ n8n claims a notification before it calls the channel. A second claim is refused
 webhook the worker repeated (its answer was lost, say) cannot send the message twice.
 Reports are idempotent: the same claim (same n8n execution) or the same outcome again
 is accepted without changing anything, which makes n8n's own retries safe.
+
+A failed notification may carry `retry_at`: the worker then queues it again, back to
+pending. An execution that lost its claim that way can still report that the message was
+delivered (it was), but no longer that it failed: that is the new execution's to say.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from aiops.incidents.models import (
     NotificationKind,
     NotificationStatus,
 )
+from aiops.notifications.redelivery import RedeliveryPolicy
 
 _EVENTS = {
     NotificationStatus.DELIVERED: EventKind.NOTIFICATION_DELIVERED,
@@ -86,7 +91,11 @@ class Recorded:
 
 
 async def record_report(
-    session: AsyncSession, notification_id: uuid.UUID, report: DeliveryReport, now: datetime
+    session: AsyncSession,
+    notification_id: uuid.UUID,
+    report: DeliveryReport,
+    policy: RedeliveryPolicy,
+    now: datetime,
 ) -> Recorded:
     """Apply one report inside the caller's transaction."""
     notification = await session.get(Notification, notification_id, with_for_update=True)
@@ -116,9 +125,17 @@ async def record_report(
             return Recorded(notification, incident, Outcome.UNCHANGED)
         msg = f"the notification is already {current.value}"
         raise DeliveryConflictError(msg)
+    if report.status != NotificationStatus.DELIVERED and _is_outdated(notification, report):
+        msg = "the notification was sent again since this execution claimed it"
+        raise DeliveryConflictError(msg)
 
     notification.status = report.status
     notification.completed_at = now
+    notification.retry_at = (
+        policy.retry_at(notification.redeliveries, now)
+        if report.status == NotificationStatus.FAILED
+        else None
+    )
     notification.route = report.route
     notification.channel = report.channel
     notification.channel_message_id = report.channel_message_id
@@ -136,10 +153,19 @@ async def record_report(
     }
     if report.error:
         details["error"] = report.error
+    if notification.retry_at is not None:
+        details["retry_at"] = notification.retry_at.isoformat()
     session.add(
         IncidentEvent(incident_id=incident.id, kind=_EVENTS[report.status], details=details)
     )
     return recorded
+
+
+def _is_outdated(notification: Notification, report: DeliveryReport) -> bool:
+    """Whether another execution has taken over, or is about to, since the claim."""
+    if report.execution_id is None or report.execution_id == notification.execution_id:
+        return False
+    return notification.execution_id is not None or notification.redeliveries > 0
 
 
 def _rounded(seconds: float | None) -> float | None:

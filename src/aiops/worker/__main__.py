@@ -1,7 +1,8 @@
 """Worker process: `python -m aiops.worker`.
 
-Runs the outbox relay and the stream consumer side by side until SIGTERM, then finishes
-the message in hand and exits. Several replicas may run at once.
+Runs the outbox relay, the stream consumers and the upkeep (stuck notifications, backlog
+metrics) side by side until SIGTERM, then finishes the message in hand and exits. Several
+replicas may run at once.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from aiops.worker.handlers import AnalyzeIncident, CollectLogContext, Handler
 from aiops.worker.metrics import WorkerMetrics
 from aiops.worker.notify import NotifyIncident
 from aiops.worker.relay import OutboxRelay
+from aiops.worker.upkeep import BacklogProbe, NotificationSweeper, Upkeep
 
 logger = logging.getLogger("aiops.worker")
 
@@ -71,9 +73,9 @@ async def run(settings: WorkerSettings, stop: asyncio.Event | None = None) -> No
     analyze = AnalyzeIncident(sessions, analyzer, settings, metrics)
     handlers: list[Handler] = [
         CollectLogContext(sessions, loki, settings, metrics),
-        NotifyIncident(TOPIC_PAGE, sessions, n8n, metrics),
-        NotifyIncident(TOPIC_ANALYZED, sessions, n8n, metrics),
-        NotifyIncident(TOPIC_RESOLVED, sessions, n8n, metrics),
+        NotifyIncident(TOPIC_PAGE, sessions, n8n, settings, metrics),
+        NotifyIncident(TOPIC_ANALYZED, sessions, n8n, settings, metrics),
+        NotifyIncident(TOPIC_RESOLVED, sessions, n8n, settings, metrics),
         # Analysis requests published to this stream before analysis had a lane of its own.
         analyze,
     ]
@@ -95,6 +97,12 @@ async def run(settings: WorkerSettings, stop: asyncio.Event | None = None) -> No
         )
         for stream in (settings.critical_analysis_stream_name, settings.analysis_stream_name)
     ]
+
+    upkeep = Upkeep(
+        NotificationSweeper(sessions, settings, metrics) if n8n else None,
+        BacklogProbe(sessions, redis, settings, metrics),
+        settings.upkeep_interval_seconds,
+    )
 
     if stop is None:
         stop = asyncio.Event()
@@ -121,6 +129,7 @@ async def run(settings: WorkerSettings, stop: asyncio.Event | None = None) -> No
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(relay.run(stop))
             tasks.create_task(consumer.run(stop))
+            tasks.create_task(upkeep.run(stop))
             for lane in analysis_lanes:
                 tasks.create_task(lane.run(stop))
     finally:

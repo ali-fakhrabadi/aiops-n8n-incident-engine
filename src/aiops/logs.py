@@ -2,7 +2,9 @@
 
 Every record is one JSON object on stdout, carrying the request ID of the request that
 produced it. Values of keys that look like credentials are replaced before they are
-written, at any nesting depth, so a careless `extra={...}` cannot leak a token.
+written, at any nesting depth, so a careless `extra={...}` cannot leak a token. Text (the
+message, tracebacks, every string value) goes through the same redaction as collected
+logs: an exception likes to quote the connection string that failed.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from aiops.context import request_id_var
+from aiops.logcontext.redaction import redact as redact_text
 
 REDACTED = "[REDACTED]"
 _SENSITIVE_KEY = re.compile(
@@ -36,7 +39,7 @@ def redact(value: Any, key: str | None = None) -> Any:
         return {item_key: redact(item, str(item_key)) for item_key, item in value.items()}
     if isinstance(value, list | tuple):
         return [redact(item) for item in value]
-    return value
+    return redact_text(value) if isinstance(value, str) else value
 
 
 class JsonFormatter(logging.Formatter):
@@ -47,7 +50,7 @@ class JsonFormatter(logging.Formatter):
             ),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_text(record.getMessage()),
         }
         request_id = request_id_var.get()
         if request_id is not None:
@@ -56,7 +59,7 @@ class JsonFormatter(logging.Formatter):
             if key not in _RECORD_ATTRIBUTES and not key.startswith("_"):
                 payload[key] = redact(value, key)
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_text(self.formatException(record.exc_info))
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 

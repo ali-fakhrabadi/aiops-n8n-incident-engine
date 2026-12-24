@@ -33,7 +33,10 @@ def _read_secret_file(path: Path, setting: str) -> str:
 class SecretFileSettings(BaseSettings):
     """Resolves `<name>_file` settings into the secret values they point to."""
 
-    model_config = SettingsConfigDict(env_prefix="AIOPS_", extra="ignore", frozen=True)
+    # hide_input: a rejected value may be a secret, and the error goes to the log.
+    model_config = SettingsConfigDict(
+        env_prefix="AIOPS_", extra="ignore", frozen=True, hide_input_in_errors=True
+    )
 
     secret_fields: ClassVar[tuple[str, ...]] = ()
 
@@ -99,6 +102,11 @@ class RuntimeSettings(DatabaseSettings):
     # Keep roughly this many entries per stream (XADD MAXLEN ~).
     stream_max_length: int = Field(default=100_000, ge=1000)
 
+    # A notification the channel refused, or n8n went silent about, is sent again this
+    # often, after 1, 2, 4, 8 and 16 times the back-off.
+    notification_max_redeliveries: int = Field(default=5, ge=0, le=20)
+    notification_retry_backoff_seconds: float = Field(default=60.0, ge=0, le=3600)
+
 
 class Settings(RuntimeSettings):
     """Settings of the API process."""
@@ -128,6 +136,9 @@ class Settings(RuntimeSettings):
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     max_request_bytes: int = Field(default=1_048_576, ge=1024)
     max_alerts_per_request: int = Field(default=500, ge=1, le=10_000)
+    # Deliveries accepted per minute (per API process; 0 is no limit). Over it the answer
+    # is 503, which Alertmanager retries.
+    ingest_requests_per_minute: int = Field(default=600, ge=0)
 
     # The same alert opening this many incidents within the window is flapping.
     flap_threshold: int = Field(default=3, ge=2)
@@ -187,19 +198,37 @@ class WorkerSettings(RuntimeSettings):
     # n8n answers once it has checked the signature, before it calls the channel.
     n8n_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
     # Attempts per stream delivery, with exponential back-off between them; after
-    # that the message is retried like any other (claim_idle_seconds).
+    # that the message is retried like any other (retry_idle_seconds).
     n8n_attempts: int = Field(default=3, ge=1, le=10)
     n8n_backoff_seconds: float = Field(default=2.0, ge=0, le=60)
     notification_token_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    # n8n accepted a notification but never claimed it, or claimed it and never reported:
+    # after these it is sent again. The second must outlast the workflow's own timeout
+    # (executionTimeout, 240 s), or a slow execution's message arrives twice.
+    notification_claim_timeout_seconds: float = Field(default=90.0, gt=0)
+    notification_delivery_timeout_seconds: float = Field(default=300.0, gt=240)
+    # Pages with sound within the window; the rest of a storm arrives silently. 0 is no
+    # limit.
+    page_burst_limit: int = Field(default=5, ge=0)
+    page_burst_window_seconds: float = Field(default=300.0, gt=0)
 
     relay_poll_seconds: float = Field(default=0.5, gt=0, le=60)
     relay_batch_size: int = Field(default=100, ge=1, le=1000)
     read_block_ms: int = Field(default=2000, ge=100, le=60_000)
-    # A message not acknowledged for this long is claimed again (retry with back-off).
-    # Keep it above llm_timeout_seconds, or a second worker may claim an analysis that
-    # is still running.
+    # An analysis not acknowledged for this long is claimed again. Keep it above
+    # llm_timeout_seconds, or a second worker may claim one that is still running.
     claim_idle_seconds: float = Field(default=600.0, ge=0)
     max_deliveries: int = Field(default=5, ge=1, le=100)
+    # Everything else takes seconds, so its retries start sooner: after retry_idle_seconds,
+    # doubling up to retry_max_idle_seconds. It must outlast one hand-off to n8n.
+    retry_idle_seconds: float = Field(default=45.0, ge=0)
+    retry_max_idle_seconds: float = Field(default=600.0, ge=0)
+    # Ten attempts span about an hour: an n8n outage that long loses no message.
+    notification_max_deliveries: int = Field(default=10, ge=1, le=100)
+    # Four span about five minutes: then the analysis goes on without the logs.
+    context_max_deliveries: int = Field(default=4, ge=1, le=100)
+    # How often stuck notifications are looked for and the backlog is measured.
+    upkeep_interval_seconds: float = Field(default=15.0, gt=0, le=300)
     consumer_name: str | None = None
     # 0 picks a free port (tests run several workers in one host).
     metrics_port: int = Field(default=9101, ge=0, le=65535)
@@ -245,7 +274,17 @@ class WorkerSettings(RuntimeSettings):
             # Otherwise another worker claims an analysis while it is still running.
             msg = "claim_idle_seconds must be longer than llm_timeout_seconds"
             raise ValueError(msg)
+        if 0 < self.retry_idle_seconds <= max(self._longest_handoff(), self.loki_timeout_seconds):
+            msg = (
+                "retry_idle_seconds must be longer than loki_timeout_seconds and all "
+                "n8n_attempts with their timeouts and back-off"
+            )
+            raise ValueError(msg)
         return self
+
+    def _longest_handoff(self) -> float:
+        waits = self.n8n_backoff_seconds * (2.0 ** (self.n8n_attempts - 1) - 1)
+        return self.n8n_attempts * self.n8n_timeout_seconds + waits
 
 
 def _http_url(value: str) -> str:

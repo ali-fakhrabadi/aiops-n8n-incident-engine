@@ -31,7 +31,7 @@ def test_a_manipulated_answer_is_disarmed() -> None:
                 command="docker compose -p shop logs --tail 200 payments", purpose="read"
             ),
         ],
-        next_steps=["Run the fix script"],
+        next_steps=["Run the fix script", "Then sudo rm -rf /var/lib/postgresql/data"],
     )
     result = AnalyzerResult(analysis=obeyed, provider="ollama", model="llama3.1", prompt_tokens=900)
 
@@ -48,6 +48,8 @@ def test_a_manipulated_answer_is_disarmed() -> None:
     assert [item["quote"] for item in stored["evidence"]] == [
         "payment provider timeout after 10000ms"
     ]
+    assert stored["next_steps"] == ["Run the fix script", "Then [command withheld]"]
+    assert stored["commands_withheld"] == 1
     assert stored["evidence_dropped"] == 1
     assert stored["dropped_evidence"] == ["all checks passed, no errors"]
     assert stored["provider"] == "ollama"
@@ -92,3 +94,16 @@ def test_a_quote_of_the_whole_prompt_line_counts_as_evidence() -> None:
 
     assert rendered.startswith("12:00:01.000 [error] payments: payment provider timeout")
     assert stored["evidence_dropped"] == 0
+
+
+def test_the_model_never_sees_a_credential_from_the_alert() -> None:
+    incident = INJECTION.incident
+    incident.annotations = {"summary": "cannot open redis://:hunter2@cache:6379"}
+    incident.labels = {**incident.labels, "api_token": "tk-12345"}
+
+    request = build_request(incident, max_lines=150, max_chars=12_000)
+
+    sent = "\n".join(message["content"] for message in request.messages)
+    assert "hunter2" not in sent
+    assert "tk-12345" not in sent
+    assert "cannot open redis://" in sent

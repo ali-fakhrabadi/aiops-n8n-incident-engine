@@ -60,3 +60,19 @@ def test_formatter_includes_the_traceback() -> None:
 
     assert "ValueError: boom" in payload["exception"]
     assert "request_id" not in payload
+
+
+def test_credentials_in_messages_values_and_tracebacks_are_masked() -> None:
+    try:
+        msg = "cannot connect to postgres://app:hunter2@db:5432/aiops"
+        raise ConnectionError(msg)
+    except ConnectionError:
+        record = _record(msg, error=f"ConnectionError: {msg}", attempts=3)
+        record.exc_info = sys.exc_info()
+
+    line = JsonFormatter().format(record)
+
+    assert "hunter2" not in line
+    payload = json.loads(line)
+    assert payload["message"] == "cannot connect to postgres://[REDACTED]@db:5432/aiops"
+    assert payload["attempts"] == 3

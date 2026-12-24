@@ -50,7 +50,9 @@ class BodySizeLimitMiddleware:
     """Reject request bodies over `max_bytes` with 413, declared or not.
 
     A Content-Length over the limit is refused before reading; a chunked body is counted
-    while it streams in, so a client cannot bypass the limit by omitting the header.
+    while it streams in, so a client cannot bypass the limit by omitting the header. Both
+    are refused when the endpoint asks for the body: by then the request has a route, so
+    metrics show where it was going.
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
@@ -61,31 +63,31 @@ class BodySizeLimitMiddleware:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        for name, value in scope.get("headers", []):
-            if name == b"content-length" and value.isdigit() and int(value) > self._max_bytes:
-                await self._too_large()(scope, receive, send)
-                return
-
+        too_large = any(
+            name == b"content-length" and value.isdigit() and int(value) > self._max_bytes
+            for name, value in scope.get("headers", [])
+        )
         received = 0
 
         async def limited_receive() -> Message:
             nonlocal received
+            if too_large:
+                raise self._refusal()
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > self._max_bytes:
-                    # An HTTPException, so FastAPI's body parsing re-raises it unchanged.
-                    raise HTTPException(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, detail=self._detail)
+                    raise self._refusal()
             return message
 
         await self._app(scope, limited_receive, send)
 
-    @property
-    def _detail(self) -> str:
-        return f"The request body is larger than {self._max_bytes} bytes."
-
-    def _too_large(self) -> ASGIApp:
-        return problem_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, detail=self._detail)
+    def _refusal(self) -> HTTPException:
+        # An HTTPException, so FastAPI's body parsing re-raises it unchanged.
+        return HTTPException(
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            detail=f"The request body is larger than {self._max_bytes} bytes.",
+        )
 
 
 class RequestContextMiddleware:

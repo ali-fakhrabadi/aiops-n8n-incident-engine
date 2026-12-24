@@ -25,6 +25,7 @@ class IngestResponse(BaseModel):
     resolved: int
     ignored: int
     flapping: int
+    rejected: int
 
 
 class IncidentSummary(BaseModel):
@@ -70,6 +71,9 @@ class NotificationOut(BaseModel):
     channel: str | None
     channel_message_id: str | None
     error: str | None
+    redeliveries: int
+    retry_at: datetime | None
+    silent: bool
 
 
 class IncidentDetail(IncidentSummary):
