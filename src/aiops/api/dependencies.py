@@ -9,7 +9,7 @@ from prometheus_client import CollectorRegistry
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from aiops.config import Settings
-from aiops.metrics import NotificationMetrics
+from aiops.metrics import IngestMetrics, NotificationMetrics
 
 
 def get_settings(request: Request) -> Settings:
@@ -22,6 +22,10 @@ def get_registry(request: Request) -> CollectorRegistry:
 
 def get_notification_metrics(request: Request) -> NotificationMetrics:
     return cast("NotificationMetrics", request.app.state.notification_metrics)
+
+
+def get_ingest_metrics(request: Request) -> IngestMetrics:
+    return cast("IngestMetrics", request.app.state.ingest_metrics)
 
 
 def get_engine(request: Request) -> AsyncEngine:

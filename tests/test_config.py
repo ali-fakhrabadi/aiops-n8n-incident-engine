@@ -44,6 +44,14 @@ def test_short_metrics_token_is_rejected() -> None:
         offline_settings(metrics_token="short")
 
 
+def test_a_rejected_secret_is_not_repeated_in_the_error() -> None:
+    with pytest.raises(ValidationError) as failure:
+        offline_settings(ingest_token="too-short", metrics_token="also-short")
+
+    assert "too-short" not in str(failure.value)
+    assert "also-short" not in str(failure.value)
+
+
 def test_secrets_do_not_appear_in_repr() -> None:
     settings = offline_settings(db_password="db-password-value")
 

@@ -385,7 +385,9 @@ def workflow() -> dict[str, Any]:
         "nodes": nodes(),
         "connections": connections(),
         "active": False,
-        "settings": {"executionOrder": "v1", "executionTimeout": 900},
+        # Shorter than AIOPS_NOTIFICATION_DELIVERY_TIMEOUT_SECONDS: an execution must be over
+        # before the engine sends its notification again.
+        "settings": {"executionOrder": "v1", "executionTimeout": 240},
         "pinData": {},
         "tags": [],
     }
@@ -407,7 +409,7 @@ def main() -> int:
             return 1
         print(f"{OUTPUT.relative_to(ROOT)} is up to date")
         return 0
-    OUTPUT.write_text(rendered, encoding="utf-8")
+    OUTPUT.write_text(rendered, encoding="utf-8", newline="\n")
     print(f"wrote {OUTPUT.relative_to(ROOT)}")
     return 0
 

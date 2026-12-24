@@ -7,7 +7,13 @@ import pytest
 import respx
 
 from aiops.logcontext.loki import LokiClient, LokiQueryError, LokiUnavailableError
-from aiops.logcontext.redaction import REDACTED, redact
+from aiops.logcontext.redaction import (
+    REDACTED,
+    REDACTED_KEY,
+    redact,
+    redact_fields,
+    redact_lines,
+)
 from aiops.logcontext.selectors import selector_for
 
 LOKI = "http://loki.test:3100"
@@ -62,6 +68,15 @@ def test_label_values_cannot_break_out_of_the_selector() -> None:
         ("token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "eyJzdWIiOiIxIn0"),
         ("aws key AKIAABCDEFGHIJKLMNOP in env", "AKIAABCDEFGHIJKLMNOP"),
         ("-----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEA", "MIIEpAIBAAKCAQEA"),
+        ("-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----", "MIIEvQ"),
+        ("redis://:onlypassword@cache:6379/0", "onlypassword"),
+        ("Authorization: Basic YXBwOnNlY3JldA==", "YXBwOnNlY3JldA"),
+        ("Authorization: Token 0a1b2c3d", "0a1b2c3d"),
+        ("proxy says Basic YXBwOnNlY3JldA==", "YXBwOnNlY3JldA"),
+        ("password: correct horse battery staple", "battery"),
+        ('{"passphrase": "correct horse", "user": "app"}', "horse"),
+        ("password='it is a \\' secret' user=app", "secret'"),
+        ('password="cut off in the middle', "middle"),
     ],
 )
 def test_redaction_removes_credentials(line: str, leaked: str) -> None:
@@ -71,11 +86,74 @@ def test_redaction_removes_credentials(line: str, leaked: str) -> None:
     assert "REDACTED" in cleaned
 
 
-def test_redaction_keeps_ordinary_lines() -> None:
-    line = "GET /api/orders 500 in 120ms: connection refused by db:5432"
-
+@pytest.mark.parametrize(
+    "line",
+    [
+        "GET /api/orders 500 in 120ms: connection refused by db:5432",
+        "prompt used token_count=12 of token_limit=4096",
+        "customer moved to the basic plan",
+        "basic authentication failed for bob",
+        "the token expired",
+    ],
+)
+def test_redaction_keeps_ordinary_lines(line: str) -> None:
     assert redact(line) == line
     assert REDACTED == "[REDACTED]"
+
+
+def test_redaction_keeps_what_surrounds_a_secret() -> None:
+    assert redact("password=abc def user=app") == f"password={REDACTED} user=app"
+    assert redact('{"token": "abc", "user": "app"}') == f'{{"token": "{REDACTED}", "user": "app"}}'
+
+
+def test_redaction_twice_changes_nothing_more() -> None:
+    once = redact("Authorization: Token 0a1b2c3d password='x y' api_key=z")
+
+    assert redact(once) == once
+
+
+def test_a_key_printed_over_several_lines_is_removed_whole() -> None:
+    lines = [
+        ("api", "loading key"),
+        ("api", "-----BEGIN RSA PRIVATE KEY-----"),
+        ("db", "QWxsIG90aGVyIHN0cmVhbXMgc3RheQ"),  # another container, in between
+        ("api", "MIIEpAIBAAKCAQEAabcdefgh"),
+        ("api", "c2hvcnQ="),
+        ("api", "-----END RSA PRIVATE KEY-----"),
+        ("api", "key loaded"),
+    ]
+
+    assert redact_lines(lines) == [
+        "loading key",
+        REDACTED_KEY,
+        "QWxsIG90aGVyIHN0cmVhbXMgc3RheQ",
+        REDACTED_KEY,
+        REDACTED_KEY,
+        REDACTED_KEY,
+        "key loaded",
+    ]
+
+
+def test_a_window_that_starts_inside_a_key_still_hides_it() -> None:
+    lines = [
+        ("api", "MIIEpAIBAAKCAQEAabcdefgh"),
+        ("api", "-----END PRIVATE KEY-----"),
+        ("api", "-----BEGIN PRIVATE KEY-----"),
+        ("api", "MIIEvQIBADANBgkqhkiG9w0B"),
+        ("api", "GET /health 200"),  # the key was cut off; ordinary lines are back
+    ]
+
+    assert redact_lines(lines) == [*[REDACTED_KEY] * 4, "GET /health 200"]
+
+
+def test_fields_named_like_secrets_are_hidden_whole() -> None:
+    fields = {"api_token": "abc", "summary": "cannot open postgres://a:b@db/x", "job": "api"}
+
+    assert redact_fields(fields) == {
+        "api_token": REDACTED,
+        "summary": f"cannot open postgres://{REDACTED}@db/x",
+        "job": "api",
+    }
 
 
 def _streams(*values: tuple[int, str], labels: dict[str, str] | None = None) -> dict[str, object]:

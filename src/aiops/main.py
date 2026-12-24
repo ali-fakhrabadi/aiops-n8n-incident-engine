@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from aiops import __version__
 from aiops.api import alerts, health, incidents, metrics, notifications
+from aiops.api.ratelimit import TokenBucket
 from aiops.config import Settings, get_settings
 from aiops.db.engine import create_database_engine
 from aiops.db.migrations import expected_heads
 from aiops.errors import install_problem_handlers
 from aiops.logs import configure_logging
-from aiops.metrics import HttpMetrics, NotificationMetrics, create_registry
+from aiops.metrics import HttpMetrics, IngestMetrics, NotificationMetrics, create_registry
 from aiops.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.registry = registry
     app.state.notification_metrics = NotificationMetrics(registry)
+    app.state.ingest_metrics = IngestMetrics(registry)
+    app.state.ingest_bucket = TokenBucket(settings.ingest_requests_per_minute)
     app.state.migration_heads = expected_heads()
 
     install_problem_handlers(app)

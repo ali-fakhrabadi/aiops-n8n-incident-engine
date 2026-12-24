@@ -87,6 +87,7 @@ def worker_settings(tmp_path: Path, **overrides: Any) -> WorkerSettings:
         "consumer_name": "test-consumer",
         "read_block_ms": 100,
         "claim_idle_seconds": 0,
+        "retry_idle_seconds": 0,
         "heartbeat_file": tmp_path / "heartbeat",
     }
     values.update(overrides)

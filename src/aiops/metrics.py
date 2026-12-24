@@ -89,3 +89,16 @@ class NotificationMetrics:
             buckets=_NOTIFICATION_BUCKETS,
             registry=registry,
         )
+
+
+class IngestMetrics:
+    """What became of the alerts Alertmanager delivered."""
+
+    def __init__(self, registry: CollectorRegistry) -> None:
+        self.alerts = Counter(
+            "aiops_alerts_total",
+            "Alerts received, by outcome (opened, updated, resolved, ignored, rejected as "
+            "malformed).",
+            ["outcome"],
+            registry=registry,
+        )

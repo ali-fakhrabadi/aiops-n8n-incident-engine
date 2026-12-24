@@ -9,9 +9,10 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aiops.api.ratelimit import TokenBucket
 from aiops.errors import PROBLEM_MEDIA_TYPE
 from aiops.incidents.models import Incident, IncidentEvent, OutboxMessage
-from tests.conftest import INGEST_TOKEN, offline_settings, serve
+from tests.conftest import INGEST_TOKEN, METRICS_TOKEN, offline_settings, serve
 from tests.factories import STARTS_AT, alert, webhook
 
 URL = "/api/v1/alerts/alertmanager"
@@ -65,6 +66,36 @@ async def test_invalid_delivery_is_a_problem_without_echo(
     assert "secret-looking-not-a-date" not in response.text
 
 
+async def test_a_runaway_sender_is_told_to_come_back(ingest_headers: dict[str, str]) -> None:
+    async with serve(offline_settings(ingest_requests_per_minute=2)) as client:
+        stranger = [await client.post(URL, json=webhook(alert())) for _ in range(3)]
+        answers = [
+            await client.post(URL, json=webhook(alert()), headers=ingest_headers) for _ in range(3)
+        ]
+
+    assert [answer.status_code for answer in stranger] == [401] * 3  # took no share
+    # 503, not 429: Alertmanager retries only 5xx. (The first two reach the absent database.)
+    assert [answer.json()["detail"] for answer in answers] == [
+        "The database is unavailable; retry.",
+        "The database is unavailable; retry.",
+        "Too many deliveries; retry.",
+    ]
+    assert answers[2].status_code == 503
+    assert 0 < int(answers[2].headers["retry-after"]) <= 30
+
+
+def test_the_token_bucket_refills() -> None:
+    now = 0.0
+    bucket = TokenBucket(per_minute=60, clock=lambda: now)
+
+    assert [bucket.take() for _ in range(60)] == [0.0] * 60
+    assert bucket.take() == 1.0
+    now = 1.5
+    assert (bucket.take(), bucket.take()) == (0.0, 0.5)
+    unlimited = TokenBucket(per_minute=0, clock=lambda: now)
+    assert unlimited.take() == 0.0
+
+
 async def test_too_many_alerts_are_refused(ingest_headers: dict[str, str]) -> None:
     alerts = [alert(fingerprint=f"{i:016x}") for i in range(3)]
     async with serve(offline_settings(max_alerts_per_request=2)) as client:
@@ -96,6 +127,7 @@ async def test_a_firing_alert_opens_an_incident(
         "resolved": 0,
         "ignored": 0,
         "flapping": 0,
+        "rejected": 0,
     }
     [incident] = await _incidents(sessions)
     assert incident.alertname == "ContainerRestarting"
@@ -243,3 +275,92 @@ async def test_only_a_firing_critical_alert_pages_at_once(
     assert response.status_code == 200
     # (An alert resolved on arrival may queue its all-clear; it never pages.)
     assert [topic for topic in await _outbox(sessions) if topic != "incident.resolved"] == topics
+
+
+@pytest.mark.integration
+async def test_a_malformed_alert_does_not_take_its_group_with_it(
+    api: httpx.AsyncClient, sessions: Sessions, ingest_headers: dict[str, str]
+) -> None:
+    broken = alert("Broken", fingerprint="not-hex!")
+    payload = webhook(broken, alert(), alert("HighMemory", fingerprint="ffffeeeeddddcccc"))
+
+    response = await api.post(URL, json=payload, headers=ingest_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["received"], body["opened"], body["rejected"]) == (3, 2, 1)
+    assert {row.alertname for row in await _incidents(sessions)} == {
+        "ContainerRestarting",
+        "HighMemory",
+    }
+    metrics = (await api.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"})).text
+    assert 'aiops_alerts_total{outcome="rejected"} 1.0' in metrics
+    assert 'aiops_alerts_total{outcome="opened"} 2.0' in metrics
+
+
+@pytest.mark.integration
+async def test_values_the_database_cannot_hold_are_made_to_fit(
+    api: httpx.AsyncClient, sessions: Sessions, ingest_headers: dict[str, str]
+) -> None:
+    odd = alert("A" * 500, labels={"path": "a\x00b"})
+    odd["annotations"] = {"summary": "nul \x00 inside", "description": "x" * 20_000}
+
+    response = await api.post(URL, json=webhook(odd), headers=ingest_headers)
+
+    assert response.json()["opened"] == 1
+    [incident] = await _incidents(sessions)
+    assert incident.alertname == "A" * 200
+    assert incident.labels["alertname"] == "A" * 500  # the label itself stays whole
+    assert incident.labels["path"] == "a\ufffdb"
+    assert incident.annotations["summary"] == "nul \ufffd inside"
+    assert len(incident.annotations["description"]) == 8192
+
+
+@pytest.mark.integration
+async def test_credentials_in_annotations_are_not_stored(
+    api: httpx.AsyncClient, sessions: Sessions, ingest_headers: dict[str, str]
+) -> None:
+    leaky = alert()
+    leaky["annotations"]["description"] = "cannot reach postgres://app:hunter2@db:5432/shop"
+    for _ in range(2):  # opened, then updated
+        await api.post(URL, json=webhook(leaky), headers=ingest_headers)
+
+        [incident] = await _incidents(sessions)
+        assert "hunter2" not in str(incident.annotations)
+
+
+@pytest.mark.integration
+async def test_batches_in_opposite_order_do_not_deadlock(
+    api: httpx.AsyncClient, sessions: Sessions, ingest_headers: dict[str, str]
+) -> None:
+    """Rows are locked in one order whatever the order of the alerts in the delivery."""
+    alerts = [alert(fingerprint=f"{i:016x}") for i in range(20)]
+    await api.post(URL, json=webhook(*alerts), headers=ingest_headers)
+
+    responses = await asyncio.gather(
+        *(
+            api.post(
+                URL,
+                json=webhook(*(alerts if turn % 2 else reversed(alerts))),
+                headers=ingest_headers,
+            )
+            for turn in range(10)
+        )
+    )
+
+    assert {response.status_code for response in responses} == {200}
+    assert {row.notification_count for row in await _incidents(sessions)} == {11}
+
+
+@pytest.mark.integration
+async def test_the_log_names_the_incidents_a_delivery_opened(
+    api: httpx.AsyncClient,
+    sessions: Sessions,
+    ingest_headers: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await api.post(URL, json=webhook(alert()), headers=ingest_headers)
+
+    [incident] = await _incidents(sessions)
+    [record] = [item for item in caplog.records if item.message == "alerts ingested"]
+    assert vars(record)["incident_ids"] == [str(incident.id)]

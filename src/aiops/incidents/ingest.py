@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 
@@ -35,6 +35,10 @@ from aiops.incidents.models import (
     Severity,
 )
 from aiops.incidents.topics import TOPIC_OPENED, TOPIC_PAGE, TOPIC_RESOLVED
+from aiops.logcontext.redaction import redact, redact_fields
+
+# The column's size. The label itself, and so the alert's identity, is stored whole.
+MAX_ALERTNAME_LENGTH = 200
 
 
 class Outcome(StrEnum):
@@ -59,6 +63,8 @@ class IngestResult:
     resolved: int
     ignored: int
     flapping: int
+    # The incidents opened, so a log line leads from a delivery to them.
+    opened_ids: tuple[uuid.UUID, ...] = ()
 
 
 async def ingest(
@@ -82,6 +88,7 @@ async def ingest(
         resolved=outcomes[Outcome.RESOLVED],
         ignored=outcomes[Outcome.IGNORED],
         flapping=flapping,
+        opened_ids=tuple(delivery.opened_ids),
     )
 
 
@@ -91,9 +98,13 @@ class _Delivery:
     receiver: str
     policy: IngestPolicy
     now: datetime
+    opened_ids: list[uuid.UUID] = field(default_factory=list)
 
     async def apply(self, alert: AlertmanagerAlert) -> tuple[Outcome, bool]:
         now = self.now
+        # Prose written by whoever wrote the rule; labels stay as they are, because they
+        # identify the alert and select its logs, and are cleaned where they leave.
+        annotations = redact_fields(alert.annotations)
         resolved = alert.status == IncidentStatus.RESOLVED
         inserted = await self.session.scalar(
             insert(Incident)
@@ -102,12 +113,12 @@ class _Delivery:
                 fingerprint=alert.identity,
                 starts_at=alert.starts_at,
                 ends_at=(alert.ends_at or now) if resolved else None,
-                alertname=alert.alertname,
+                alertname=alert.alertname[:MAX_ALERTNAME_LENGTH],
                 severity=alert.severity.value,
                 status=alert.status.value,
                 labels=alert.labels,
-                annotations=alert.annotations,
-                generator_url=alert.generator_url or None,
+                annotations=annotations,
+                generator_url=redact(alert.generator_url) or None,
                 first_received_at=now,
                 last_received_at=now,
                 resolved_at=now if resolved else None,
@@ -121,6 +132,7 @@ class _Delivery:
             .returning(Incident.id)
         )
         if inserted is not None:
+            self.opened_ids.append(inserted)
             return Outcome.OPENED, await self._opened(inserted, alert)
 
         incident = await self.session.scalar(
@@ -133,7 +145,7 @@ class _Delivery:
             raise RuntimeError(msg)
         incident.last_received_at = now
         incident.notification_count += 1
-        incident.annotations = alert.annotations
+        incident.annotations = annotations
         if incident.status == IncidentStatus.FIRING and resolved:
             incident.status = IncidentStatus.RESOLVED
             incident.ends_at = alert.ends_at or now

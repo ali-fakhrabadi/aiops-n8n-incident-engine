@@ -1,11 +1,14 @@
 """Redis Streams consumer group with retries and a dead-letter stream.
 
-* New messages are read with XREADGROUP; a handled message is acknowledged (XACK).
-* A message whose handler failed stays pending. Once it has been idle for
-  `claim_idle_seconds`, XAUTOCLAIM hands it to a live consumer again; this is the retry,
-  and it also rescues messages of a consumer that crashed.
-* After `max_deliveries` attempts the message goes to the dead-letter stream, the
-  handler records the failure, and the message is acknowledged.
+* New messages are read with XREADGROUP, one at a time: a message is this consumer's from
+  the moment it is read, and must not age behind slow ones. A handled message is
+  acknowledged (XACK).
+* A message whose handler failed stays pending. Once it has been idle for the delay in
+  its handler's schedule, XCLAIM hands it to a live consumer again; this is the retry,
+  and it also rescues messages of a consumer that crashed. (XAUTOCLAIM knows only one
+  delay for every message, so n8n's restart would cost as much as a model's.)
+* When the last attempt in the schedule fails, the handler records the failure, the
+  message goes to the dead-letter stream, and it is acknowledged.
 """
 
 from __future__ import annotations
@@ -29,7 +32,9 @@ from aiops.worker.metrics import WorkerMetrics
 
 logger = logging.getLogger(__name__)
 
-READ_COUNT = 10
+# Messages handled per pass, new ones and retries each, so neither starves the other.
+BATCH = 10
+PENDING_PAGE = 100
 MAX_BACKOFF_SECONDS = 30.0
 
 # Shapes of redis-py's replies with decode_responses=True (its own annotations are wider).
@@ -64,17 +69,21 @@ class StreamConsumer:
     async def run_once(self) -> int:
         """Retry due messages, then read new ones (blocking up to read_block_ms)."""
         handled = await self._retry_due()
-        response = await self._redis.xreadgroup(
-            self._settings.consumer_group,
-            self._name,
-            {self._settings.stream_name: ">"},
-            count=READ_COUNT,
-            block=self._settings.read_block_ms,
-        )
-        for _stream, entries in cast("StreamsReply | None", response) or []:
-            for message_id, fields in entries:
-                await self._process(message_id, fields)
-                handled += 1
+        for turn in range(BATCH):
+            response = await self._redis.xreadgroup(
+                self._settings.consumer_group,
+                self._name,
+                {self._settings.stream_name: ">"},
+                count=1,
+                block=self._settings.read_block_ms if turn == 0 else None,
+            )
+            streams = cast("StreamsReply | None", response)
+            if not streams:
+                break
+            for _stream, entries in streams:
+                for message_id, fields in entries:
+                    await self._process(message_id, fields, deliveries=1)
+                    handled += 1
         return handled
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -98,36 +107,66 @@ class StreamConsumer:
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
     async def _retry_due(self) -> int:
+        """Claim and handle the pending messages whose delay is over, oldest first."""
         settings = self._settings
-        reply = await self._redis.xautoclaim(
+        shortest = min((h.retry.base_seconds for h in self._handlers.values()), default=0.0)
+        handled = 0
+        first = "-"
+        while handled < BATCH:
+            page = await self._redis.xpending_range(
+                settings.stream_name,
+                settings.consumer_group,
+                min=first,
+                max="+",
+                count=PENDING_PAGE,
+                idle=int(shortest * 1000),
+            )
+            for entry in page:
+                handled += await self._retry(entry)
+                if handled >= BATCH:
+                    break
+            if len(page) < PENDING_PAGE:
+                break
+            first = "(" + cast("str", page[-1]["message_id"])
+        return handled
+
+    async def _retry(self, entry: Mapping[str, Any]) -> int:
+        """Handle one pending message again if it is due; 1 if it was."""
+        settings = self._settings
+        message_id = str(entry["message_id"])
+        found = cast(
+            "list[Entry]",
+            await self._redis.xrange(settings.stream_name, min=message_id, max=message_id),
+        )
+        if not found:
+            # Trimmed from the stream meanwhile (MAXLEN): there is nothing left to retry.
+            logger.error("a pending message is gone from the stream", extra={"id": message_id})
+            await self._ack(message_id, "", "dropped")
+            return 0
+        fields = found[0][1]
+        handler = self._handlers.get(fields.get("topic", ""))
+        delivered = int(entry["times_delivered"])
+        delay_ms = int(handler.retry.delay(delivered) * 1000) if handler is not None else 0
+        if int(entry["time_since_delivered"]) < delay_ms:
+            return 0
+        # The idle time is checked again by Redis: another replica may have been faster.
+        claimed = await self._redis.xclaim(
             settings.stream_name,
             settings.consumer_group,
             self._name,
-            min_idle_time=int(settings.claim_idle_seconds * 1000),
-            start_id="0-0",
-            count=READ_COUNT,
+            min_idle_time=delay_ms,
+            message_ids=[message_id],
         )
-        # [next start id, claimed entries, ids deleted from the stream meanwhile]
-        claimed = cast("list[Entry]", reply[1])
-        for message_id, fields in claimed:
-            deliveries = await self._deliveries(message_id)
-            if deliveries > settings.max_deliveries:
-                await self._dead_letter(message_id, fields, deliveries - 1)
-            else:
-                await self._process(message_id, fields)
-        return len(claimed)
+        if not claimed:
+            return 0
+        if handler is not None and delivered >= handler.retry.max_deliveries:
+            # Its last attempt neither finished nor failed: the worker died with it.
+            await self._dead_letter(message_id, fields, delivered)
+        else:
+            await self._process(message_id, fields, deliveries=delivered + 1)
+        return 1
 
-    async def _deliveries(self, message_id: str) -> int:
-        pending = await self._redis.xpending_range(
-            self._settings.stream_name,
-            self._settings.consumer_group,
-            min=message_id,
-            max=message_id,
-            count=1,
-        )
-        return int(pending[0]["times_delivered"]) if pending else 1
-
-    async def _process(self, message_id: str, fields: Mapping[str, str]) -> None:
+    async def _process(self, message_id: str, fields: Mapping[str, str], deliveries: int) -> None:
         topic = fields.get("topic", "")
         handler = self._handlers.get(topic)
         if handler is None:
@@ -151,12 +190,20 @@ class StreamConsumer:
             )
             await self._ack(message_id, topic, "dropped")
         except Exception as exc:
-            # Not acknowledged: XAUTOCLAIM retries it after claim_idle_seconds.
+            last = deliveries >= handler.retry.max_deliveries
             logger.warning(
-                "message failed; will retry",
-                extra={"id": message_id, "topic": topic, "error": f"{type(exc).__name__}: {exc}"},
+                "message failed; giving up" if last else "message failed; will retry",
+                extra={
+                    "id": message_id,
+                    "topic": topic,
+                    "deliveries": deliveries,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
             )
             self._metrics.messages.labels(topic, "failed").inc()
+            if last:
+                await self._dead_letter(message_id, fields, deliveries)
+            # Otherwise not acknowledged: _retry_due claims it when its delay is over.
         else:
             await self._ack(message_id, topic, "processed")
         finally:
@@ -189,8 +236,13 @@ class StreamConsumer:
         if handler is not None:
             try:
                 await handler.on_exhausted(_payload(fields), reason)
+            except PermanentError:
+                logger.exception("the failure cannot be recorded", extra={"id": message_id})
             except Exception:
+                # The incident would wait for ever for a stage nobody works on any more.
+                # Left pending, the message comes back here after its delay.
                 logger.exception("recording the failure failed", extra={"id": message_id})
+                return
         entry: dict[FieldT, EncodableT] = {"original_id": message_id, "reason": reason}
         for key, value in fields.items():
             entry.setdefault(key, value)
