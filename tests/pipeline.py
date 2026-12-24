@@ -26,6 +26,7 @@ from aiops.worker.handlers import AnalyzeIncident, CollectLogContext, Handler
 from aiops.worker.metrics import WorkerMetrics
 from aiops.worker.notify import NotifyIncident
 from aiops.worker.relay import OutboxRelay
+from aiops.worker.upkeep import NotificationSweeper
 from tests.factories import STARTS_AT, webhook
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -78,9 +79,10 @@ class Pipeline:
         )
         handlers: list[Handler] = [
             CollectLogContext(sessions, client, settings, self.metrics, clock=lambda: NOW),
-            NotifyIncident(TOPIC_PAGE, sessions, n8n, self.metrics, clock=lambda: NOW),
-            NotifyIncident(TOPIC_ANALYZED, sessions, n8n, self.metrics, clock=lambda: NOW),
-            NotifyIncident(TOPIC_RESOLVED, sessions, n8n, self.metrics, clock=lambda: NOW),
+            *(
+                NotifyIncident(topic, sessions, n8n, settings, self.metrics, clock=lambda: NOW)
+                for topic in (TOPIC_PAGE, TOPIC_ANALYZED, TOPIC_RESOLVED)
+            ),
             analyze,
         ]
         self.relay = OutboxRelay(sessions, redis, settings, self.metrics)
@@ -125,6 +127,13 @@ class Pipeline:
         for _ in range(passes):
             if await self.run() == 0:
                 return
+
+    async def sweep(self, later: timedelta) -> int:
+        """Settle overdue notifications as if `later` had passed since NOW."""
+        sweeper = NotificationSweeper(
+            self.sessions, self.settings, self.metrics, clock=lambda: NOW + later
+        )
+        return await sweeper.sweep()
 
     async def incident(self, incident_id: object) -> Incident:
         async with self.sessions() as session:

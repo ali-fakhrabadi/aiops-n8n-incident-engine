@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aiops.api.auth import require_callback_token
-from aiops.api.dependencies import get_notification_metrics, get_session_factory
+from aiops.api.dependencies import get_notification_metrics, get_session_factory, get_settings
+from aiops.config import Settings
 from aiops.incidents.models import NotificationStatus
 from aiops.incidents.schemas import NotificationOut
 from aiops.metrics import NotificationMetrics
@@ -24,6 +25,7 @@ from aiops.notifications.delivery import (
     UnknownNotificationError,
     record_report,
 )
+from aiops.notifications.redelivery import RedeliveryPolicy
 
 router = APIRouter(
     prefix="/api/v1/notifications",
@@ -66,6 +68,7 @@ async def report_delivery(
     report: DeliveryReportIn,
     sessions: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
     metrics: Annotated[NotificationMetrics, Depends(get_notification_metrics)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> NotificationOut:
     """Idempotent: repeating a claim from the same execution, or the same outcome, is a
     no-op that returns the current state; so is any retry n8n makes."""
@@ -82,6 +85,7 @@ async def report_delivery(
                     error=report.error,
                     execution_id=report.execution_id,
                 ),
+                RedeliveryPolicy.of(settings),
                 datetime.now(UTC),
             )
             out = NotificationOut.model_validate(recorded.notification)

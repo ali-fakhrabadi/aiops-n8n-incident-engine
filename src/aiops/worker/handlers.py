@@ -30,9 +30,10 @@ from aiops.incidents.models import (
 )
 from aiops.incidents.topics import TOPIC_ANALYZED, TOPIC_CONTEXT_READY, TOPIC_OPENED
 from aiops.logcontext.loki import LokiClient, LokiQueryError
-from aiops.logcontext.redaction import redact
+from aiops.logcontext.redaction import redact_lines
 from aiops.logcontext.selectors import selector_for
 from aiops.worker.metrics import WorkerMetrics
+from aiops.worker.retries import RetrySchedule, analysis_schedule, context_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class PermanentError(Exception):
 
 class Handler(Protocol):
     topic: str
+    retry: RetrySchedule
 
     async def handle(self, payload: Mapping[str, Any]) -> None: ...
 
@@ -71,6 +73,7 @@ class CollectLogContext:
         metrics: WorkerMetrics,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self.retry = context_schedule(settings)
         self._sessions = sessions
         self._loki = loki
         self._settings = settings
@@ -118,6 +121,13 @@ class CollectLogContext:
                 {"reason": str(exc), "selector": selector.query},
             )
             return
+        # The level may differ from line to line of one container; its source does not.
+        texts = redact_lines(
+            [
+                ((line.labels.get("container"), line.labels.get("compose_service")), line.line)
+                for line in lines
+            ]
+        )
         context = {
             "source": "loki",
             "selector": selector.query,
@@ -128,9 +138,9 @@ class CollectLogContext:
                 {
                     "ts": line.timestamp.isoformat(),
                     "labels": line.labels,
-                    "line": redact(line.line)[: settings.loki_max_line_length],
+                    "line": text[: settings.loki_max_line_length],
                 }
-                for line in lines
+                for line, text in zip(lines, texts, strict=True)
             ],
         }
         status = ContextStatus.COLLECTED if lines else ContextStatus.EMPTY
@@ -193,6 +203,7 @@ class AnalyzeIncident:
         metrics: WorkerMetrics,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self.retry = analysis_schedule(settings)
         self._sessions = sessions
         self._analyzer = analyzer
         self._settings = settings
@@ -265,6 +276,7 @@ class AnalyzeIncident:
                 details["commands"] = len(analysis["suggested_commands"])
                 details["commands_rejected"] = len(analysis["rejected_commands"])
                 details["evidence_dropped"] = analysis["evidence_dropped"]
+                details["commands_withheld"] = analysis["commands_withheld"]
             kind = (
                 EventKind.ANALYSIS_COMPLETED
                 if status == AnalysisStatus.COMPLETED
@@ -279,6 +291,8 @@ class AnalyzeIncident:
         provider = str(analysis.get("provider", "unknown"))
         self._metrics.analyses.labels(provider, status.value).inc()
         if status == AnalysisStatus.COMPLETED:
-            self._metrics.commands_rejected.labels(provider).inc(len(analysis["rejected_commands"]))
+            self._metrics.commands_rejected.labels(provider).inc(
+                len(analysis["rejected_commands"]) + analysis["commands_withheld"]
+            )
             self._metrics.evidence_dropped.labels(provider).inc(analysis["evidence_dropped"])
         logger.info("analysis stored", extra={"incident_id": str(incident_id), **details})

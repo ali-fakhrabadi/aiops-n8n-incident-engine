@@ -2,9 +2,10 @@
 
 Only the checked parts of an analysis leave the engine: commands that passed the
 read-only allowlist and evidence found in the logs or the alert. Rejected commands and
-invented quotes stay in the incident record for review. Every text field may still
-contain whatever the monitored systems wrote, so the workflow escapes it before it
-reaches a chat.
+invented quotes stay in the incident record for review; so does a command an attacker
+wrote into a log line that the model then quoted. Labels and annotations are redacted.
+Every text field may still contain whatever the monitored systems wrote, so the workflow
+escapes it before it reaches a chat.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from aiops.analysis.safety import withhold_commands
 from aiops.incidents.models import (
     AnalysisStatus,
     Incident,
@@ -19,6 +21,7 @@ from aiops.incidents.models import (
     Notification,
     NotificationStatus,
 )
+from aiops.logcontext.redaction import redact, redact_fields
 
 PAYLOAD_VERSION = 1
 
@@ -39,10 +42,14 @@ def _analysis(incident: Incident) -> dict[str, Any]:
                 "confidence": stored.get("confidence"),
                 "summary": stored.get("summary"),
                 "probable_cause": stored.get("probable_cause"),
-                "evidence": stored.get("evidence", []),
+                "evidence": [
+                    {**item, "quote": withhold_commands(item["quote"])[0]}
+                    for item in stored.get("evidence", [])
+                ],
                 "suggested_commands": stored.get("suggested_commands", []),
                 "next_steps": stored.get("next_steps", []),
-                "commands_rejected": len(stored.get("rejected_commands", [])),
+                "commands_rejected": len(stored.get("rejected_commands", []))
+                + stored.get("commands_withheld", 0),
             }
         )
     elif incident.analysis_status == AnalysisStatus.FAILED:
@@ -61,6 +68,8 @@ def notification_payload(
 ) -> dict[str, Any]:
     """`page` is the incident's page, for the analysis that follows it."""
     resolved = notification.reported_status == IncidentStatus.RESOLVED
+    # A page that failed reached nobody: then the analysis is the first on-call hears.
+    paged = page is not None and page.status != NotificationStatus.FAILED
     reply_to = (
         page.channel_message_id
         if page is not None and page.status == NotificationStatus.DELIVERED
@@ -73,8 +82,10 @@ def notification_payload(
             "kind": notification.kind,
             "created_at": _iso(notification.created_at),
             # On-call has been paged already: the analysis goes out silently, as a reply.
-            "follows_page": page is not None,
+            "follows_page": paged,
             "reply_to_message_id": reply_to,
+            # A burst of pages rang already: this one arrives without sound.
+            "silent": notification.silent,
         },
         "incident": {
             "id": str(incident.id),
@@ -87,9 +98,9 @@ def notification_payload(
             "starts_at": _iso(incident.starts_at),
             "resolved_at": _iso(incident.resolved_at) if resolved else None,
             "first_received_at": _iso(incident.first_received_at),
-            "labels": incident.labels,
-            "annotations": incident.annotations,
-            "generator_url": incident.generator_url,
+            "labels": redact_fields(incident.labels),
+            "annotations": redact_fields(incident.annotations),
+            "generator_url": redact(incident.generator_url) if incident.generator_url else None,
         },
         "analysis": _analysis(incident),
     }

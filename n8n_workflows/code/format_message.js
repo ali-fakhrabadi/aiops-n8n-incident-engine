@@ -8,7 +8,8 @@
 //   page      critical and firing, not flapping: a message with sound. The engine sends
 //             these at once, before any analysis, as their own message kind ("page")
 //   reply     the analysis that follows a page: silent, a reply to the page in the chat
-//   quiet     any other critical or warning (flapping, resolved): a silent message
+//   quiet     any other critical or warning (flapping, resolved), and what the engine
+//             held back because a burst of pages rang already: a silent message
 //   suppress  info and everything else: recorded, not sent
 const MAX_LENGTH = 4096; // Telegram's limit for one message
 const LABELS = ['compose_project', 'compose_service', 'container', 'service', 'instance', 'job'];
@@ -30,14 +31,14 @@ function clip(value, max) {
 }
 
 function route() {
-  if (notification.kind === 'page') return 'page';
+  if (notification.kind === 'page') return notification.silent ? 'quiet' : 'page';
   if (notification.follows_page) {
-    // Without the page's message ID (its delivery failed) there is nothing to reply to.
+    // The page may still be on its way: then there is no message to reply to yet.
     return notification.reply_to_message_id ? 'reply' : 'quiet';
   }
   const severity = incident.severity;
   if (severity === 'critical' && incident.status === 'firing' && !incident.flapping) {
-    return 'page';
+    return notification.silent ? 'quiet' : 'page';
   }
   if (severity === 'critical' || severity === 'warning') {
     return 'quiet';
@@ -91,7 +92,8 @@ function analysisSections() {
   ];
   const commands = (analysis.suggested_commands || []).slice(0, 6);
   if (commands.length) {
-    const block = commands.map((item) => escape(clip(item.command, 200))).join('\n');
+    // Whole or not at all: a command cut short may do something else. (At most 300.)
+    const block = commands.map((item) => escape(item.command)).join('\n');
     sections.push(`<b>Read-only checks</b>\n<pre>${block}</pre>`);
   }
   const evidence = (analysis.evidence || []).slice(0, 3);
@@ -102,10 +104,10 @@ function analysisSections() {
   const steps = (analysis.next_steps || []).slice(0, 4);
   if (steps.length) {
     const list = steps.map((step, index) => `${index + 1}. ${escape(clip(step, 200))}`);
-    sections.push(`<b>Next steps</b>\n${list.join('\n')}`);
+    sections.push(`<b>Next steps</b> <i>(the model's words, not checked)</i>\n${list.join('\n')}`);
   }
   if (analysis.commands_rejected > 0) {
-    sections.push(`<i>${analysis.commands_rejected} suggested command(s) withheld: not read-only.</i>`);
+    sections.push(`<i>${analysis.commands_rejected} command(s) withheld: not read-only.</i>`);
   }
   return sections;
 }

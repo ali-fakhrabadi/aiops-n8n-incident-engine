@@ -1,6 +1,10 @@
 """Alertmanager webhook payload (version 4), validated with explicit size limits.
 
 https://prometheus.io/docs/alerting/latest/configuration/#webhook_config
+
+Alertmanager drops a delivery that was refused with a 4xx, so one malformed alert must not
+take the others of its group with it: the endpoint reads the envelope first
+(AlertmanagerDelivery) and then every alert by itself.
 """
 
 from __future__ import annotations
@@ -8,15 +12,38 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from aiops.incidents.models import IncidentStatus, Severity
 
-LabelName = Annotated[str, StringConstraints(min_length=1, max_length=128)]
-LabelValue = Annotated[str, StringConstraints(max_length=1024)]
-AnnotationValue = Annotated[str, StringConstraints(max_length=8192)]
+MAX_ANNOTATION_LENGTH = 8192
+MAX_RECEIVER_LENGTH = 256
+
+
+def _without_nul(value: Any) -> Any:
+    # Valid in JSON, but PostgreSQL stores no NUL character in text or jsonb.
+    return value.replace("\x00", "\ufffd") if isinstance(value, str) else value
+
+
+LabelName = Annotated[
+    str, BeforeValidator(_without_nul), StringConstraints(min_length=1, max_length=128)
+]
+LabelValue = Annotated[str, BeforeValidator(_without_nul), StringConstraints(max_length=1024)]
+# Prose, so it is cut rather than refused: an alert is worth more than its description.
+AnnotationValue = Annotated[
+    str, BeforeValidator(_without_nul), AfterValidator(lambda text: text[:MAX_ANNOTATION_LENGTH])
+]
 
 Labels = Annotated[dict[LabelName, LabelValue], Field(max_length=64)]
 Annotations = Annotated[dict[LabelName, AnnotationValue], Field(max_length=64)]
@@ -39,9 +66,9 @@ class AlertmanagerAlert(BaseModel):
     annotations: Annotations = Field(default_factory=dict)
     starts_at: datetime = Field(alias="startsAt")
     ends_at: datetime | None = Field(default=None, alias="endsAt")
-    generator_url: Annotated[str, StringConstraints(max_length=4096)] = Field(
-        default="", alias="generatorURL"
-    )
+    generator_url: Annotated[
+        str, BeforeValidator(_without_nul), StringConstraints(max_length=4096)
+    ] = Field(default="", alias="generatorURL")
     fingerprint: Annotated[str, StringConstraints(max_length=64, pattern=r"^[0-9a-fA-F]*$")] = ""
 
     @field_validator("labels")
@@ -80,18 +107,53 @@ class AlertmanagerAlert(BaseModel):
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-class AlertmanagerWebhook(BaseModel):
+class _Envelope(BaseModel):
+    # Only what is used: the common labels and annotations repeat the alerts' own, and a
+    # limit on them would refuse alerts that are fine.
     model_config = ConfigDict(extra="ignore", populate_by_name=True, frozen=True)
 
     version: Literal["4"]
-    group_key: Annotated[str, StringConstraints(max_length=4096)] = Field(alias="groupKey")
-    truncated_alerts: int = Field(default=0, ge=0, alias="truncatedAlerts")
     status: Literal["firing", "resolved"]
-    receiver: Annotated[str, StringConstraints(max_length=256)]
-    group_labels: Labels = Field(default_factory=dict, alias="groupLabels")
-    common_labels: Labels = Field(default_factory=dict, alias="commonLabels")
-    common_annotations: Annotations = Field(default_factory=dict, alias="commonAnnotations")
-    external_url: Annotated[str, StringConstraints(max_length=4096)] = Field(
-        default="", alias="externalURL"
-    )
+    receiver: Annotated[
+        str,
+        BeforeValidator(_without_nul),
+        AfterValidator(lambda text: text[:MAX_RECEIVER_LENGTH]),
+    ]
+
+
+class AlertmanagerWebhook(_Envelope):
+    """A delivery whose alerts are all valid."""
+
     alerts: Annotated[list[AlertmanagerAlert], Field(min_length=1, max_length=10_000)]
+
+
+class AlertmanagerDelivery(_Envelope):
+    """A delivery as received: each alert is checked by itself, in `checked`."""
+
+    alerts: Annotated[
+        list[Any],
+        Field(
+            min_length=1,
+            max_length=10_000,
+            description="Alertmanager's alerts. A malformed one is skipped and counted as "
+            "`rejected`; the delivery is refused only if all of them are.",
+        ),
+    ]
+
+    def checked(self) -> tuple[AlertmanagerWebhook | None, list[dict[str, Any]]]:
+        """The valid alerts (None if there are none), and the errors of the others."""
+        alerts: list[AlertmanagerAlert] = []
+        errors: list[dict[str, Any]] = []
+        for index, item in enumerate(self.alerts):
+            try:
+                alerts.append(AlertmanagerAlert.model_validate(item))
+            except ValidationError as exc:
+                # The first error of each is enough to find it; the input is not repeated.
+                first = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+                errors.append({**first, "loc": ("body", "alerts", index, *first["loc"])})
+        if not alerts:
+            return None, errors
+        webhook = AlertmanagerWebhook.model_construct(
+            version=self.version, status=self.status, receiver=self.receiver, alerts=alerts
+        )
+        return webhook, errors

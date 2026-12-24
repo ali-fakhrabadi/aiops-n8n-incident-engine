@@ -9,8 +9,8 @@
 # does not need it, so alerts are accepted while Redis is down.
 #
 # Networks:
-#   backend  internal only, no internet access: PostgreSQL, Redis, API, worker, n8n,
-#            n8n-runners (the Code nodes)
+#   backend  internal only, no internet access: PostgreSQL, Redis, API, worker, n8n
+#   runners  internal only: n8n and n8n-runners (the Code nodes), which reach nothing else
 #   edge     host ports and outbound traffic (Loki, LLM, notification channels)
 #
 # Database roles (created by docker/postgres/initdb when the volume is first created):
@@ -70,7 +70,9 @@ x-app: &app
 services:
   postgres:
     <<: *hardened
-    image: postgres:17.12-alpine
+    # Digest-pinned like every image here. Override (POSTGRES_IMAGE, REDIS_IMAGE) only for
+    # an image from a mirror, and keep the major version.
+    image: ${POSTGRES_IMAGE:-postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325}
     # Runs as its own user from the start, so no capabilities are needed to drop privileges.
     user: postgres
     environment:
@@ -108,7 +110,7 @@ services:
 
   redis:
     <<: *hardened
-    image: redis:7.4.12-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
     user: redis
     command: [redis-server, /run/secrets/redis.conf]
     secrets:
@@ -161,6 +163,7 @@ services:
       AIOPS_INGEST_TOKEN_FILE: /run/secrets/ingest_token
       AIOPS_API_TOKEN_FILE: /run/secrets/api_token
       AIOPS_CALLBACK_TOKEN_FILE: /run/secrets/callback_token
+      AIOPS_INGEST_REQUESTS_PER_MINUTE: ${AIOPS_INGEST_REQUESTS_PER_MINUTE:-600}
     secrets: [aiops_app_db_password, metrics_token, ingest_token, api_token, callback_token]
     ports:
       - "127.0.0.1:${AIOPS_HTTP_PORT:-8020}:8000"
@@ -195,6 +198,8 @@ services:
       # The n8n workflow's webhook; set it empty in .env to turn notifications off.
       AIOPS_N8N_WEBHOOK_URL: ${AIOPS_N8N_WEBHOOK_URL-http://n8n:5678/webhook/aiops-incident}
       AIOPS_N8N_WEBHOOK_SECRET_FILE: /run/secrets/n8n_webhook_secret
+      # Pages that may ring within five minutes; the rest of a storm arrives silently.
+      AIOPS_PAGE_BURST_LIMIT: ${AIOPS_PAGE_BURST_LIMIT:-5}
     # Ollama usually runs on the host itself (it wants all of the machine's memory).
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -329,7 +334,7 @@ services:
       - /home/node/.cache:uid=1000,gid=1000,mode=0700
     ports:
       - "127.0.0.1:${N8N_HTTP_PORT:-5678}:5678"
-    networks: [backend, edge]
+    networks: [backend, runners, edge]
     # A proxy on the host (v2rayA, Squid, ...) is reachable as host.docker.internal.
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -351,7 +356,7 @@ services:
           memory: 1G
 
   # Runs the workflow's Code nodes, apart from n8n: this container has no database
-  # password, no encryption key, no credentials and no route out of the backend network.
+  # password, no encryption key, no credentials, and a network with nothing but n8n on it.
   # Its launcher starts a JavaScript runner on demand and stops it when idle. The image
   # version must match n8n's; ./docker/n8n/task-runners.json allows `crypto` (the
   # webhook's payload hash) and no other module, built in or external.
@@ -370,7 +375,7 @@ services:
     tmpfs:
       - /tmp
       - /home/runner:uid=1000,gid=1000,mode=0700
-    networks: [backend]
+    networks: [runners]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5680/healthz"]
       interval: 10s
@@ -419,6 +424,8 @@ services:
 
 networks:
   backend:
+    internal: true
+  runners:
     internal: true
   edge: {}
 

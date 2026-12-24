@@ -249,7 +249,7 @@ test('a failed analysis says why, and withheld commands are counted', async () =
   const withheld = await format(payload({ analysis: { ...payload().analysis, commands_rejected: 2 } }));
 
   assert.match(failed.text, /<i>No analysis: model &lt;timeout&gt;<\/i>/);
-  assert.match(withheld.text, /2 suggested command\(s\) withheld: not read-only/);
+  assert.match(withheld.text, /2 command\(s\) withheld: not read-only/);
 });
 
 test('a page goes out with sound and without an analysis', async () => {
@@ -267,6 +267,40 @@ test('a page goes out with sound and without an analysis', async () => {
   assert.match(message.text, /^🔴 <b>CRITICAL<\/b> · <b>ContainerRestarting<\/b>/);
   assert.match(message.text, /<i>Analysis follows\.<\/i>/);
   assert.doesNotMatch(message.text, /Probable cause/);
+});
+
+test('a page held back in a storm, and the analysis in its place, arrive without sound', async () => {
+  const page = await format(
+    payload({
+      notification: { id: 'n-0', kind: 'page', silent: true },
+      analysis: { status: 'pending' },
+    }),
+  );
+  const analysis = await format(
+    payload({ notification: { id: 'n-1', kind: 'firing', follows_page: false, silent: true } }),
+  );
+
+  for (const message of [page, analysis]) {
+    assert.equal(message.route, 'quiet');
+    assert.equal(message.disable_notification, true);
+  }
+});
+
+test('the next steps are marked as the unchecked words of the model', async () => {
+  const { text } = await format(payload());
+
+  assert.match(text, /<b>Next steps<\/b> <i>\(the model's words, not checked\)<\/i>/);
+});
+
+test('a command is shown whole, never cut short', async () => {
+  const command = `docker logs ${'x'.repeat(280)}`;
+  const { text } = await format(
+    payload({
+      analysis: { ...payload().analysis, suggested_commands: [{ command, purpose: '' }] },
+    }),
+  );
+
+  assert.ok(text.includes(`<pre>${command}</pre>`));
 });
 
 test('the analysis after a page is a silent reply to it', async () => {

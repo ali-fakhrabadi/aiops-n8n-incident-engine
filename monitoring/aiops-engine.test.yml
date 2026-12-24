@@ -1,0 +1,64 @@
+# promtool test rules (`make check-rules`): each rule fires on what it is for, and only then.
+rule_files: [aiops-engine.rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a healthy engine is quiet
+    interval: 1m
+    input_series:
+      - { series: 'up{job="aiops-api"}', values: "1x60" }
+      - { series: aiops_notifications_oldest_seconds, values: "20x60" }
+      - { series: 'aiops_notifications_total{kind="page",route="page",status="delivered"}', values: "0+1x60" }
+      - { series: 'aiops_notifications_total{kind="page",route="page",status="failed"}', values: "0x60" }
+      - { series: aiops_dead_letters, values: "0x60" }
+      - { series: aiops_outbox_oldest_seconds, values: "1x60" }
+      - { series: aiops_analysis_oldest_pending_seconds, values: "120x60" }
+      - { series: 'aiops_alerts_total{outcome="opened"}', values: "0+1x60" }
+    promql_expr_test:
+      - expr: count(ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: []
+
+  - name: a dead worker, and what it leaves behind
+    interval: 1m
+    input_series:
+      - { series: 'up{job="aiops-worker"}', values: "1x5 0x30" }
+      - { series: 'up{job="other"}', values: "0x30" }
+      - { series: 'aiops_dead_letters{instance="a"}', values: "0x5 3x30" }
+      - { series: 'aiops_dead_letters{instance="b"}', values: "0x5 3x30" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="AiopsEngineDown"}', value: 1 }
+          - { labels: '{alertname="AiopsDeadLetters"}', value: 1 } # one, not one per replica
+
+  - name: n8n or the channel is down
+    interval: 1m
+    input_series:
+      - { series: aiops_notifications_oldest_seconds, values: "0+60x30" }
+      - { series: 'aiops_notifications_total{kind="page",route="page",status="failed"}', values: "0x5 1x30" }
+      - { series: 'aiops_notification_redeliveries_total{kind="page",cause="failed",outcome="gave_up"}', values: "0x5 1x30" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 18m
+        exp_samples:
+          - { labels: '{alertname="AiopsNotificationsStuck"}', value: 1 }
+          - { labels: '{alertname="AiopsNotificationsFailing"}', value: 1 }
+          - { labels: '{alertname="AiopsNotificationsGivenUp"}', value: 1 }
+
+  - name: Redis, the model, a broken rule and a storm
+    interval: 1m
+    input_series:
+      - { series: aiops_outbox_oldest_seconds, values: "0+60x60" }
+      - { series: aiops_analysis_oldest_pending_seconds, values: "0+60x60" }
+      - { series: 'aiops_alerts_total{outcome="rejected"}', values: "0x35 2x30" }
+      - { series: aiops_pages_held_back_total, values: "0x35 4x30" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 40m
+        exp_samples:
+          - { labels: '{alertname="AiopsOutboxStuck"}', value: 1 }
+          - { labels: '{alertname="AiopsAnalysisSlow"}', value: 1 }
+          - { labels: '{alertname="AiopsAlertsRejected"}', value: 1 }
+          - { labels: '{alertname="AiopsPagesHeldBack"}', value: 1 }

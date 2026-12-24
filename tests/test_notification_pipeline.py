@@ -94,6 +94,7 @@ async def test_an_analysed_incident_is_handed_to_n8n(make_pipeline: MakePipeline
         "created_at": NOW.isoformat(),
         "follows_page": False,
         "reply_to_message_id": None,
+        "silent": False,
     }
     assert payload["incident"]["severity"] == "warning"
     assert payload["incident"]["resolved_at"] is None
@@ -183,7 +184,9 @@ async def test_giving_up_without_a_notification_records_nothing(
 ) -> None:
     pipeline = make_pipeline(notify=False)
     [incident] = await pipeline.deliver(alert())
-    handler = NotifyIncident(TOPIC_ANALYZED, pipeline.sessions, None, pipeline.metrics)
+    handler = NotifyIncident(
+        TOPIC_ANALYZED, pipeline.sessions, None, pipeline.settings, pipeline.metrics
+    )
 
     await handler.on_exhausted({"incident_id": str(incident.id)}, "gave up after 5 attempts")
 
@@ -255,7 +258,7 @@ async def test_n8n_down_for_good_ends_as_a_failed_notification(
     make_pipeline: MakePipeline,
 ) -> None:
     respx.post(N8N_WEBHOOK).mock(return_value=httpx.Response(503, text="Service Unavailable"))
-    pipeline = make_pipeline(max_deliveries=2)
+    pipeline = make_pipeline(notification_max_deliveries=2)
     [incident] = await pipeline.deliver(alert())
 
     await pipeline.run_until_idle()

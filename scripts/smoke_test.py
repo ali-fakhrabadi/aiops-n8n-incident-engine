@@ -220,6 +220,8 @@ class Smoke:
         if detail is None:
             return problem
         sent = {n["kind"]: n for n in detail["notifications"]}
+        if sent["page"]["silent"]:
+            return "the page was held back: too many rang within 5 minutes; wait and run again"
         for kind, route in (("page", "page"), ("firing", "reply")):
             notification = sent[kind]
             if notification["status"] != "delivered" or not notification["channel_message_id"]:
@@ -340,6 +342,35 @@ class Smoke:
             else f"unexpected error: {result.stderr.strip()}"
         )
 
+    def app_role_cannot_hide_a_trace(self) -> str | None:
+        """The timeline can only be added to, and incidents cannot be deleted."""
+        for sql in (
+            "UPDATE incident_events SET kind = kind WHERE false",
+            "DELETE FROM incident_events WHERE false",
+            "DELETE FROM notifications WHERE false",
+            "DELETE FROM incidents WHERE false",
+        ):
+            result = psql_as("aiops_app", "aiops_app_db_password", "aiops", sql)
+            if result.returncode == 0:
+                return f"aiops_app may run: {sql}"
+            if "permission denied" not in result.stderr:
+                return f"unexpected error: {result.stderr.strip()}"
+        return None
+
+    def code_nodes_reach_only_n8n(self) -> str | None:
+        """The task runner's container cannot even resolve the engine's other services."""
+        reachable = []
+        for host in ("postgres", "redis", "api"):
+            result = subprocess.run(
+                [*COMPOSE, "exec", "-T", "n8n-runners", "getent", "hosts", host],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.stdout.strip():
+                reachable.append(host)
+        return f"reachable: {', '.join(reachable)}" if reachable else None
+
     def databases_are_separated(self) -> str | None:
         result = psql_as("n8n", "n8n_db_password", "aiops", "SELECT 1")
         if result.returncode == 0:
@@ -418,7 +449,12 @@ def main() -> int:
             smoke.internal_services_not_published,
         ),
         ("The API's database role cannot change the schema", smoke.app_role_cannot_change_schema),
+        (
+            "The API's database role cannot delete incidents or rewrite their timeline",
+            smoke.app_role_cannot_hide_a_trace,
+        ),
         ("The n8n role cannot open the aiops database", smoke.databases_are_separated),
+        ("The Code nodes' container reaches nothing but n8n", smoke.code_nodes_reach_only_n8n),
     ]
     failures = 0
     for name, check in checks:
