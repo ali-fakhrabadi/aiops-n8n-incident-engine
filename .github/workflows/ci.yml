@@ -66,7 +66,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:17.12-alpine
+        image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_DB: aiops
           POSTGRES_USER: postgres
@@ -79,7 +79,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
       redis:
-        image: redis:7.4.12-alpine
+        image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports:
           - 6379:6379
         options: >-
@@ -225,6 +225,15 @@ jobs:
 
       - name: Smoke test (alert to Telegram, retries included)
         run: python3 scripts/smoke_test.py --fake-telegram
+
+      - name: n8n Code node tests, in the Node.js version n8n ships
+        run: make test-workflow
+
+      - name: Prometheus rules
+        run: make check-rules
+
+      - name: A backup can be taken and restored
+        run: make backup backup-check
 
       - name: n8n comes back after a restart of its container
         run: |

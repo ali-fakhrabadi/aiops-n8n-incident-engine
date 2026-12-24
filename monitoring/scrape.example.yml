@@ -1,0 +1,14 @@
+# Scrape jobs for the engine, to add to a Prometheus on the same Docker network
+# (docker-compose.observability.yml joins the API and the worker to it). The rules in
+# aiops-engine.rules.yml expect these job names.
+scrape_configs:
+  - job_name: aiops-api
+    authorization:
+      credentials_file: /run/secrets/aiops_metrics_token # secrets/metrics_token
+    static_configs:
+      - targets: ["aiops-api:8000"]
+
+  # No token: the worker's port is not published on the host.
+  - job_name: aiops-worker
+    static_configs:
+      - targets: ["aiops-worker:9101"]

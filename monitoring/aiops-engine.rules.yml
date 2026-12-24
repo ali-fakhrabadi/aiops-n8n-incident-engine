@@ -1,0 +1,75 @@
+# Alerts about the engine itself, for the Prometheus that scrapes it (see
+# scrape.example.yml, and docs/operations.md for what to do about each).
+#
+# Route them to a receiver that does not go through the engine: it cannot page about its
+# own outage. The gauges are measured by every worker replica alike, hence max().
+groups:
+  - name: aiops-engine
+    rules:
+      - alert: AiopsEngineDown
+        expr: up{job=~"aiops-api|aiops-worker"} == 0
+        for: 2m
+        labels: { severity: critical, team: aiops }
+        annotations:
+          summary: "{{ $labels.job }} cannot be scraped"
+          description: Alerts may be accepted but not analysed or sent, or not accepted at all.
+
+      - alert: AiopsNotificationsStuck
+        expr: max(aiops_notifications_oldest_seconds) > 900
+        for: 2m
+        labels: { severity: critical, team: aiops }
+        annotations:
+          summary: A notification has had no outcome for {{ $value | humanizeDuration }}
+          description: On-call may not have heard of an alert. Check n8n and the channel.
+
+      - alert: AiopsNotificationsFailing
+        expr: sum by (kind) (increase(aiops_notifications_total{status="failed"}[15m])) > 0
+        labels: { severity: critical, team: aiops }
+        annotations:
+          summary: "The channel refused {{ $labels.kind }} messages"
+          description: They are sent again for half an hour, then given up.
+
+      - alert: AiopsNotificationsGivenUp
+        expr: sum by (kind) (increase(aiops_notification_redeliveries_total{outcome="gave_up"}[1h])) > 0
+        labels: { severity: critical, team: aiops }
+        annotations:
+          summary: "{{ $labels.kind }} notifications were given up"
+          description: Nobody was told. Look at the incidents, then `make requeue`.
+
+      - alert: AiopsDeadLetters
+        expr: max(aiops_dead_letters) > 0
+        for: 1m
+        labels: { severity: warning, team: aiops }
+        annotations:
+          summary: "{{ $value }} message(s) in the dead-letter stream"
+          description: Their retries ran out. `make requeue` lists them; clear them afterwards.
+
+      - alert: AiopsOutboxStuck
+        expr: max(aiops_outbox_oldest_seconds) > 60
+        for: 2m
+        labels: { severity: critical, team: aiops }
+        annotations:
+          summary: Incidents are stored but have not reached the worker for {{ $value | humanizeDuration }}
+          description: The relay cannot publish to Redis.
+
+      - alert: AiopsAnalysisSlow
+        expr: max(aiops_analysis_oldest_pending_seconds) > 1800
+        for: 5m
+        labels: { severity: warning, team: aiops }
+        annotations:
+          summary: An incident has waited {{ $value | humanizeDuration }} for its analysis
+          description: The model is down or slower than the alerts come in. Pages are not affected.
+
+      - alert: AiopsAlertsRejected
+        expr: increase(aiops_alerts_total{outcome="rejected"}[15m]) > 0
+        labels: { severity: warning, team: aiops }
+        annotations:
+          summary: Malformed alerts were rejected
+          description: The API's log says which field ("malformed alerts rejected"). Fix the rule.
+
+      - alert: AiopsPagesHeldBack
+        expr: sum(increase(aiops_pages_held_back_total[15m])) > 0
+        labels: { severity: warning, team: aiops }
+        annotations:
+          summary: "{{ $value | humanize }} pages arrived without sound in an alert storm"
+          description: Read them in the chat; the first ones rang.
