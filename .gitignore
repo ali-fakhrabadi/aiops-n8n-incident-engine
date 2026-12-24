@@ -2,6 +2,8 @@
 .env
 secrets/*
 !secrets/README.md
+# Database dumps (`make backup`): incidents quote log lines.
+backups/
 
 # Python
 __pycache__/

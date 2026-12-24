@@ -6,7 +6,8 @@
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.observability.yml
 #
 # Only the API and the worker join that stack's internal network: the API as
-# `aiops-api` (its endpoints still need their tokens), the worker to query Loki.
+# `aiops-api` (its endpoints still need their tokens), the worker as `aiops-worker`, to
+# query Loki and to be scraped (monitoring/scrape.example.yml).
 # Any other Loki works too: leave this file out and set AIOPS_LOKI_URL instead.
 
 services:
@@ -23,7 +24,8 @@ services:
     networks:
       backend: {}
       edge: {}
-      observability: {}
+      observability:
+        aliases: [aiops-worker]
 
 networks:
   observability:

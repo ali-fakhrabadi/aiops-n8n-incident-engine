@@ -18,6 +18,8 @@ coverage.xml
 htmlcov
 reports
 docs
+backups
+monitoring
 tests
 scripts
 docker

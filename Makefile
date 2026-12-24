@@ -31,13 +31,16 @@ UV_COMPILE := /tmp/.local/bin/uv pip compile --quiet --generate-hashes \
 
 # The image the Code-node tests run in (it has Node.js); .env may override it.
 SCREENSHOTS_IMAGE := aiops-screenshots:local
-N8N_IMAGE ?= n8nio/n8n:2.45.6@sha256:45edf89655fd66dd55ea9336c1791ad14777599fdbf6c5aec6db583ede99a40b
+# The Code-node tests use the image the stack runs, so there is one version to update.
+N8N_IMAGE ?= $(shell sed -n 's/.*N8N_IMAGE:-\([^}]*\)}.*/\1/p' docker-compose.yml | head -n 1)
+PROMETHEUS_IMAGE ?= prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
 REQUIRED_SECRETS := metrics_token callback_token n8n_webhook_secret n8n_owner_password \
 	n8n_runners_auth_token telegram_bot_token
 
 .PHONY: help env secrets lock build up down destroy ps logs migrate revision \
 	test lint format typecheck audit ci smoke evaluate workflow workflow-check \
-	test-workflow n8n-setup telegram-test telegram-chats simulate screenshots
+	test-workflow check-rules n8n-setup telegram-test telegram-chats simulate screenshots \
+	backup backup-check restore requeue
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_.-]+:.*## / {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -68,6 +71,10 @@ up: ## Build, migrate, set up n8n and start the stack; waits until health checks
 	@for name in $(REQUIRED_SECRETS); do \
 		test -e "secrets/$$name" || { echo "secrets/$$name is missing: run 'make secrets'"; exit 1; }; \
 	done
+	@if [[ -z "$(TELEGRAM_CHAT_ID)" || ! -s secrets/telegram_bot_token ]]; then \
+		echo "WARNING: TELEGRAM_CHAT_ID or secrets/telegram_bot_token is empty: alerts are"; \
+		echo "         analysed, but nobody is told. See 'Telegram setup' in the README."; \
+	fi
 	$(COMPOSE) up --detach --build --wait --wait-timeout 300
 
 down: ## Stop the stack (data volumes are kept)
@@ -107,7 +114,7 @@ typecheck: ## Strict mypy
 audit: ## Check locked runtime dependencies for known vulnerabilities
 	$(DEV_RUN) pip-audit --requirement requirements.txt --require-hashes --disable-pip --strict
 
-ci: lint typecheck test audit workflow-check test-workflow ## Run the same checks as CI
+ci: lint typecheck test audit workflow-check test-workflow check-rules ## Run the same checks as CI
 
 smoke: ## End-to-end checks of the running stack (SMOKE_ARGS=--telegram also pages Telegram)
 	python3 scripts/smoke_test.py $(SMOKE_ARGS)
@@ -131,6 +138,23 @@ test-workflow: ## Unit tests of the n8n Code nodes (node --test, in the n8n imag
 	docker run --rm --read-only --network none --user node \
 		--volume "$(CURDIR)/n8n_workflows:/workflows:ro" --entrypoint node \
 		$(N8N_IMAGE) --test /workflows/tests/code_nodes.test.mjs
+
+check-rules: ## Validate and unit-test the engine's Prometheus alert rules (promtool)
+	docker run --rm --read-only --network none --volume "$(CURDIR)/monitoring:/monitoring:ro" \
+		--tmpfs /tmp --workdir /tmp --entrypoint promtool $(PROMETHEUS_IMAGE) \
+		test rules /monitoring/aiops-engine.test.yml
+
+backup: ## Dump both databases into ./backups/<time> (the secrets are not in it)
+	COMPOSE="$(COMPOSE)" bash scripts/backup.sh
+
+backup-check: ## Restore a backup into a throwaway database and count its rows (BACKUP=dir)
+	COMPOSE="$(COMPOSE)" bash scripts/restore.sh --check "$(or $(BACKUP),latest)"
+
+restore: ## REPLACE both databases with a backup (BACKUP=dir, or the latest)
+	COMPOSE="$(COMPOSE)" bash scripts/restore.sh "$(or $(BACKUP),latest)"
+
+requeue: ## Retry what was given up (REQUEUE_ARGS="dead", "notification <id>", "incident <id>")
+	$(COMPOSE) exec -T worker python -m aiops.worker.requeue $(or $(REQUEUE_ARGS),dead)
 
 n8n-setup: ## Re-import n8n's credentials and workflow (after changing TELEGRAM_*), restart n8n
 	$(COMPOSE) stop n8n
