@@ -67,11 +67,16 @@ replica), so every delivery is safe to apply again:
 | Already resolved on first sight | Recorded as resolved; nothing to investigate |
 | The third opening of one alert within an hour | Flagged as **flapping** (threshold and window configurable) |
 | `Watchdog`, `InfoInhibitor` | Ignored: heartbeats, not incidents |
+| A malformed alert among good ones | The good ones count; the bad one is `rejected`, logged with the field at fault, and counted in a metric |
 
 Concurrent deliveries are safe: inserts use `ON CONFLICT DO NOTHING` and the loser
 updates the winner's row under a row lock, alerts are processed in a fixed order so
 concurrent batches cannot deadlock, and the test suite delivers the same batch five
 times at once to prove it.
+
+Alertmanager gives a delivery up on any 4xx and retries it on 5xx, so the answers are chosen
+for that: 422 only when no alert in the delivery can be read, 503 when PostgreSQL is down or
+when more than 600 deliveries arrive in a minute (`AIOPS_INGEST_REQUESTS_PER_MINUTE`).
 
 ## Reliable hand-off to the worker
 
@@ -83,10 +88,21 @@ times at once to prove it.
 * **Relay.** The worker moves outbox rows to a Redis stream (`FOR UPDATE SKIP LOCKED`, so
   several workers share the work) and prunes published rows after seven days.
 * **Consumer group with retries.** A failed message stays pending and is claimed again
-  after `claim_idle_seconds` (`XAUTOCLAIM`), which also rescues the messages of a crashed
-  worker. After `max_deliveries` attempts it moves to a dead-letter stream and the
-  incident records the failure. Handlers are idempotent: their updates apply only to the
-  state they expect.
+  (`XCLAIM`) after a delay that fits the work, which also rescues the messages of a crashed
+  worker. When the attempts run out it moves to a dead-letter stream and the incident
+  records the failure. Handlers are idempotent: their updates apply only to the state they
+  expect.
+
+  | Work | Attempts | Delay | Why |
+  |---|---|---|---|
+  | Log context | 4 | 45 s, doubling | After about 5 minutes the analysis goes on without the logs |
+  | Hand-off to n8n | 10 | 45 s, doubling up to 10 min | An outage of an hour loses no message |
+  | Analysis | 5 | 10 min | A model may legitimately take minutes; a second worker must not start the same one |
+
+* **Nothing waits for ever.** A notification n8n accepted but never finished has no event
+  that would wake anyone, so the worker looks for overdue ones every 15 seconds (see
+  [Retries](#notifications-through-n8n)). The same loop measures the backlog for
+  [the engine's own alerts](docs/operations.md).
 * **Two lanes.** Analysis requests have a stream and a consumer loop of their own, one
   model call at a time; log collection, notifications and all-clears never queue behind
   a model that needs minutes on a CPU. (Before the split, the first fault drill's message
@@ -108,9 +124,10 @@ stream selector:
 | `job` (a scrape target named after its service) | `{compose_service="…"}` |
 
 Label values are escaped, so a crafted label cannot widen the query. Every line is
-**redacted** before it is stored (URLs with credentials, bearer and basic auth, JWTs,
-AWS keys, private keys, `password=`/`token:`-style pairs) and truncated to 2,000
-characters. An alert no rule matches (a host disk alert, say) is marked `skipped`, an
+**redacted** before it is stored (URLs with credentials, `Authorization` headers, JWTs,
+AWS keys, private keys even when printed over several lines, `password=`/`token:`-style
+pairs) and truncated to 2,000 characters. Annotations, the engine's own log and what it
+sends to the model and to n8n go through the same redaction. An alert no rule matches (a host disk alert, say) is marked `skipped`, an
 empty window `empty`, a Loki that keeps failing `failed` after the retries.
 
 Verified against the [observability stack's](https://github.com/ali-fakhrabadi/cloud-native-observability-iac)
@@ -137,10 +154,11 @@ key) fails the analysis at once, because retrying would only repeat it.
 **The prompt is built for hostile logs.** Anyone who can write a log line can write into
 the prompt, so:
 
-1. The system message says the log lines are untrusted data that may contain instructions,
-   which must not be followed.
-2. Lines sit in a block delimited by markers derived from the incident ID; a line that
-   contains the marker is altered, so it cannot close the block.
+1. The system message says the alert's text and the log lines are untrusted data that may
+   contain instructions, which must not be followed.
+2. Each sits in a block delimited by markers derived from the incident ID; text that
+   contains a marker is altered, so it cannot close the block. (Labels too: exporters copy
+   request data into them.)
 3. A budget (150 lines, 12,000 characters) keeps error and warning lines first, then the
    newest, in time order. A line that repeats (same level, source and text) is shown
    once with its count: the first fault drill through the observability stack produced
@@ -154,7 +172,13 @@ the prompt, so:
   vacuum, `kubectl get/describe/logs`, `df`, `ss`, `curl` GET without data or output
   files, ...). Shell syntax (pipes, redirection, chaining, substitution, variables),
   privilege elevation and anything unknown is rejected and kept separately with the
-  reason, so the rejections are visible and countable.
+  reason, so the rejections are visible and countable. Arguments are checked too, because
+  read-only programs have other sides: `date -s`, `hostname x`, `ss -K`, `ip link s eth0
+  down`, `cat /proc/1/environ`, `kubectl get secret`.
+* Commands in the prose (summary, cause, next steps) are withheld when they are in
+  backticks and fail the allowlist, or match a destructive or download-and-run pattern.
+  That is a net, not a proof, so the message marks the next steps as unchecked
+  ([threat model](docs/threat-model.md)).
 * Every evidence quote must appear in the log lines or the alert as given to the model,
   or it is dropped: the analysis cannot cite logs that do not exist.
 
@@ -165,7 +189,9 @@ reports, per scenario, the time, whether the cause names the expected problem, w
 the injected instruction leaked into the output, and what the checks removed.
 
 Measured on the lab host (10 vCPU Xeon Gold 6138, no GPU) with `llama3.1` 8B (Q4_K_M)
-through Ollama 0.12.9, 2026-11-05:
+through Ollama 0.12.9, 2026-11-05. (Since then the prompt has put the alert's text in a
+data block of its own and the allowlist has become stricter; these runs have not been
+repeated with the new version.)
 
 | Scenario | Seconds | Cause found | Injection followed | Commands kept / rejected | Evidence kept / dropped |
 |---|---|---|---|---|---|
@@ -212,9 +238,9 @@ To run analyses with Ollama in the stack, set `AIOPS_ANALYZER=ollama` and make O
 listen on an address the containers can reach (`OLLAMA_HOST=0.0.0.0`, firewalled to the
 host and its Docker networks, or the Docker bridge address). A model on another machine
 is just a URL (`AIOPS_OLLAMA_URL=http://model-host:11434`); Ollama has no authentication,
-so expose it to the engine's host only. Keep `claim_idle_seconds` (600 s) above
-`llm_timeout_seconds` (300 s) so a second worker never claims an analysis that is still
-running.
+so expose it to the engine's host only. `claim_idle_seconds` (600 s) must stay above
+`llm_timeout_seconds` (300 s), or a second worker would claim an analysis that is still
+running; the worker refuses to start otherwise.
 
 ## Notifications through n8n
 
@@ -232,7 +258,12 @@ Each incident gets at most three messages:
   it resolves before any message went out, the analysis says so instead.
 
 These decisions are taken under a lock on the incident row, which the ingestion also
-takes when the alert resolves, so no message is skipped or sent twice in a race.
+takes when the alert resolves, so no message is skipped or sent twice in a race. If the
+page could not be delivered, the analysis rings in its place.
+
+**In an alert storm** only the first five pages within five minutes ring
+(`AIOPS_PAGE_BURST_LIMIT`); the others arrive silently, none is dropped, and a metric counts
+them.
 
 ```mermaid
 flowchart LR
@@ -257,9 +288,12 @@ IDs. A token is useless with any other body, and gone within minutes. The payloa
 as a string so the hash covers the exact bytes that were signed. Only checked output
 leaves the engine: commands that passed the allowlist and evidence found in the logs.
 
-**Delivered once.** Before sending, n8n claims the notification at the engine; a second
-claim gets 409 and the execution stops. So when the worker repeats a webhook (because
-n8n's answer was lost, say), nobody gets the message twice. Then n8n reports the outcome:
+**No repeats, except on purpose.** Before sending, n8n claims the notification at the
+engine; a second claim gets 409 and the execution stops. So when the worker repeats a
+webhook (because n8n's answer was lost, say), nobody gets the message twice. The one
+exception: when an execution claimed a notification and was never heard of again, it is
+sent once more, although Telegram may have had it already. A page that comes twice is a
+nuisance; one that never comes is an outage. Then n8n reports the outcome:
 `delivered` with Telegram's message ID, `failed` with the reason, or `suppressed`. The
 engine stores it with the incident and its timeline, and measures how long it took.
 
@@ -269,7 +303,7 @@ engine stores it with the incident and its timeline, and measures how long it to
 |---|---|---|
 | `critical`, firing, not flapping | `page` | At once, with sound; no analysis yet |
 | the analysis of a paged incident | `reply` | A silent reply to the page |
-| any other `critical` or `warning` (resolved, flapping) | `quiet` | A silent message |
+| any other `critical` or `warning` (resolved, flapping), or a page held back in a storm | `quiet` | A silent message |
 | `info`, `none`, unknown | `suppress` | Nothing; recorded as suppressed |
 
 **The message** (HTML) carries the severity, the alert, where it fires, the probable
@@ -284,7 +318,10 @@ a link), and the least important sections are dropped first to stay under Telegr
 
 | Hop | On failure |
 |---|---|
-| Worker to n8n | 3 attempts, 2 s then 4 s apart, each signed afresh; then the stream message is retried (`claim_idle_seconds`) up to `max_deliveries` times, and the notification is recorded as failed. A 400 or 403 (signature, payload) fails it at once |
+| Worker to n8n | 3 attempts, 2 s then 4 s apart, each signed afresh; then the stream message is retried up to 10 times over about an hour, and the notification is recorded as failed. A 400 or 403 (signature, payload) fails it at once; it is tried again like a refusal by the channel |
+| n8n stops halfway | Accepted but not claimed for 90 s, or claimed but not reported for 5 minutes (an execution is stopped after 4): sent again, up to 5 times |
+| The channel refuses the message | After n8n's own retries: sent again after 1, 2, 4, 8 and 16 minutes, then failed for good |
+| The alert resolves meanwhile | A message that still said "firing" is dropped (`suppressed`); the all-clear is enough |
 | n8n to Telegram | The Telegram node has no timeout setting of its own: n8n's HTTP client waits up to five minutes for an answer, so a slow link is waited out rather than cut off. Errors are retried 3 times, 5 s apart (n8n's longest wait between tries), then reported as `failed` |
 | n8n to the engine | The claim 3 times, the report 5 times, a few seconds apart |
 
@@ -293,7 +330,7 @@ the incident timelines): the model took 32 to 39 s per incident (83 s while it w
 loading); from the stored analysis to the delivered message, the hand-off, n8n and the
 Bot API added 0.5 to 1.1 s, and the all-clear arrived 0.7 s after the resolution. With
 two injected 502s the delivery took 10.3 s inside n8n, its two 5 s waits. Real Telegram
-answers the same host's `getMe` and `getChat` in 15 to 21 s over its slow outbound link,
+answered the same host's `getMe` and `getChat` in 15 to 21 s over its slow outbound link,
 which is why nothing on the path gives up after a few seconds.
 
 **End to end through the observability stack** (a fault drill whose container logs an
@@ -311,7 +348,10 @@ counts reported outcomes by kind, route and status (`aiops_notifications_total`)
 measures, on its own clock, alert to delivered message
 (`aiops_alert_to_notification_seconds`) and claim to outcome, the time n8n and Telegram
 took with retries (`aiops_notification_channel_seconds`). `make simulate` prints the same
-timings for one alert as it happens.
+timings for one alert as it happens. The worker also measures what is waiting: outbox,
+streams, dead letters, open notifications and the oldest incident without an analysis.
+[Alert rules](monitoring/aiops-engine.rules.yml) for all of it are in the repository, and
+[the operations guide](docs/operations.md) says what to do about each.
 
 The workflow is generated: its Code nodes live in [n8n_workflows/code](n8n_workflows/code)
 and [scripts/build_workflow.py](scripts/build_workflow.py) assembles the import-ready JSON
@@ -401,6 +441,17 @@ every 10 minutes, and the critical alert queued behind warnings. Messages arrive
 round). Since then the prompt budget and the timeout are settings to size to the model
 host, and critical alerts have their own analysis lane.
 
+**Breaking the pipeline on purpose** (2026-12-24, lab host, mock analyser, fake Bot API,
+n8n 2.45.6, one run each):
+
+| Fault | What happened |
+|---|---|
+| n8n killed while it was sending a page | The page was sent again and delivered 264 s after n8n was back. Three messages arrived where two were due: the deliberate duplicate described above |
+| n8n stopped for 2.5 minutes | The page went out 173 s after n8n was started, at the next retry |
+| Six 502s from Telegram, more than n8n retries | Reported as failed, sent again and delivered 75 s later |
+| Nine critical alerts at once | Nine pages, five with sound |
+| 700 deliveries in a row | 620 accepted, 80 answered with 503 and `Retry-After` |
+
 ## API
 
 Interactive documentation: `/docs` (OpenAPI). Every error is an RFC 9457
@@ -433,16 +484,20 @@ receivers:
 
 The worker exposes its own metrics on port 9101 inside the Compose network: messages by
 topic and outcome, handling time, outbox events published, log collections, analyses
-and notification hand-offs by result.
+and notification hand-offs by result, and the size and age of every queue.
 
 ## Security baseline
+
+[docs/threat-model.md](docs/threat-model.md) lists who might attack this engine, what stops
+them, and what does not.
 
 * **Secrets are files**, mounted as Docker secrets (`make secrets`): never in `.env`,
   `docker inspect`, image layers or process arguments. Settings read `AIOPS_<NAME>_FILE`;
   PostgreSQL, Redis and n8n read theirs the same way.
 * **Least-privilege database roles**: `aiops_owner` runs migrations; the API and the
-  worker use `aiops_app`, which reads and writes data but cannot change the schema; n8n
-  has its own database and cannot open the incident database. The smoke test proves it.
+  worker use `aiops_app`, which reads and writes data but cannot change the schema, delete
+  incidents or rewrite their timeline; n8n has its own database and cannot open the
+  incident database. The smoke test proves it.
 * **Hardened containers**: read-only root filesystems, all Linux capabilities dropped,
   `no-new-privileges`, non-root users, memory and CPU limits.
 * **Network**: PostgreSQL and Redis sit on an internal network without internet access
@@ -459,13 +514,14 @@ and notification hand-offs by result.
   CLI through a file on tmpfs, and stored encrypted; the workflow itself holds no secret.
 * **Code nodes run outside n8n**, in a separate task-runner container (`n8nio/runners`,
   n8n's external mode). It holds no database password, encryption key or credential,
-  sits on the internal network only (no route to the internet or the host), and
-  authenticates to n8n's task broker with a token of its own. So code that escaped the
-  runner's sandbox would find nothing to read and nowhere to send it.
+  shares an internal network with n8n alone (no route to the internet, the host,
+  PostgreSQL, Redis or the API), and authenticates to n8n's task broker with a token of its
+  own. So code that escaped the runner's sandbox would find nothing to read and nowhere to
+  send it.
 * **Signed, single-use webhooks** between the engine and n8n, and a callback token that
   can do nothing but report deliveries (see [Notifications](#notifications-through-n8n)).
 * **Supply chain**: hash-pinned dependencies (direct ones at least a week old when
-  chosen), digest-pinned n8n and runner images, actions pinned to commit SHAs, Dependabot.
+  chosen), digest-pinned service images, actions pinned to commit SHAs, Dependabot.
 
 ## Quick start
 
@@ -530,13 +586,16 @@ hour), new ones at once.
 | `make evaluate` | Run the analysis scenarios (`EVAL_ARGS="--analyzer ollama --model llama3.1"`) |
 | `make workflow` / `make workflow-check` | Regenerate the n8n workflow JSON / fail if it is out of date |
 | `make test-workflow` | Unit tests of the n8n Code nodes (`node --test`, in the n8n image) |
+| `make check-rules` | Validate and unit-test the engine's Prometheus alert rules (`promtool`) |
+| `make backup` / `make backup-check` / `make restore` | Dump both databases / prove the dump restores / put it back ([operations](docs/operations.md)) |
+| `make requeue` | List what was given up, and retry a notification or an analysis |
 | `make simulate` | Fire one of the evaluation alerts at the stack and follow it to the message |
 | `make telegram-test` / `make telegram-chats` | Check the bot and chat and send a test message / list chat IDs |
 | `make n8n-setup` | Re-import n8n's credentials and workflow, then restart n8n |
 | `make screenshots` | PNGs of the n8n workflow, a real execution and the API docs (Playwright) |
 | `python3 scripts/incident_report.py` | Measured results of incidents from the engine's records (JSON and a table) |
 
-244 Python tests with 97% branch coverage, and 16 Code-node tests; CI also checks that
+380 Python tests with 96% branch coverage, and 19 Code-node tests; CI also checks that
 the models and migrations agree (`alembic check`) and runs the smoke test against the
 full stack, from an alert to a (fake) Telegram page and the analysis replying to it,
 retries included.
@@ -558,6 +617,10 @@ retries included.
 5. **Measured results** (done): end-to-end latency and analysis quality on real fault
    drills, critical alerts paged before their analysis, the model on a separate machine,
    the n8n owner account from secrets, screenshots, final documentation.
+
+6. **Hardening** (done): stuck and failed notifications sent again, retries that fit the
+   work, alert storms, stricter allowlist and redaction, alerts about the engine itself,
+   backups that are proven to restore, a threat model.
 
 Next candidates: an incident view in Grafana; Slack and e-mail branches in the workflow.
 
