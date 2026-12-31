@@ -195,6 +195,9 @@ jobs:
             type=ref,event=branch
             type=raw,value=latest,enable={{is_default_branch}}
 
+      - name: Date for the image's security updates
+        run: echo "TODAY=$(date -u +%F)" >> "$GITHUB_ENV"
+
       - name: Build runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -206,6 +209,8 @@ jobs:
             ${{ steps.meta.outputs.tags }}
             ${{ env.LOCAL_TAG }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SECURITY_UPDATES_AS_OF=${{ env.TODAY }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

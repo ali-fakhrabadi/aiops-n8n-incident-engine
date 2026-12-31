@@ -18,7 +18,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:${PATH}" \
     PYTHONPATH=/app/src
 # Debian security fixes published since the base image was built (the scan in CI fails
-# on HIGH and CRITICAL findings that have a fix).
+# on HIGH and CRITICAL findings that have a fix). CI passes the date: a cached layer would
+# keep the fixes of the day it was built.
+ARG SECURITY_UPDATES_AS_OF=""
 RUN apt-get update     && apt-get upgrade --yes --no-install-recommends     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log
 WORKDIR /app
 
